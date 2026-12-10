@@ -9,10 +9,8 @@ import {
   Settings,
   RefreshCw,
 } from 'lucide-react'
-import { QuinceLogo } from './QuinceLogo'
 import { SocketConnectionState, TurnPhase } from '../types/chat'
 import { useTheme } from '../context/ThemeContext'
-import { useSound } from '../context/SoundContext'
 
 interface NavbarProps {
   title: string
@@ -20,8 +18,10 @@ interface NavbarProps {
   sidebarOpen: boolean
   connectionState: SocketConnectionState
   turnPhase: TurnPhase
+  isSpeaking?: boolean
   onToggleSidebar: () => void
   onRenameTitle: (title: string) => void
+  onStopSpeaking?: () => void
   onOpenSettings: () => void
   onReconnect: () => void
 }
@@ -42,13 +42,14 @@ export const Navbar: React.FC<NavbarProps> = ({
   sidebarOpen,
   connectionState,
   turnPhase,
+  isSpeaking = false,
   onToggleSidebar,
   onRenameTitle,
+  onStopSpeaking,
   onOpenSettings,
   onReconnect,
 }) => {
   const { isDark, toggleTheme } = useTheme()
-  const { soundEnabled, toggleSound } = useSound()
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(title)
 
@@ -83,40 +84,36 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
         </button>
 
-        <div className="flex items-center gap-2 min-w-0">
-          <QuinceLogo size="sm" />
-          {editing ? (
-            <input
-              type="text"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onBlur={commitTitle}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') commitTitle()
-                if (e.key === 'Escape') {
-                  setDraft(title)
-                  setEditing(false)
-                }
-              }}
-              autoFocus
-              className="rounded-lg border border-quince-400/60 bg-white dark:bg-stone-900 px-2 py-0.5 text-sm font-medium text-stone-950 dark:text-white focus:outline-none max-w-[220px]"
-            />
-          ) : (
-            <button
-              type="button"
-              disabled={!canRenameTitle}
-              onClick={() => canRenameTitle && setEditing(true)}
-              className={`truncate text-sm font-semibold text-stone-900 dark:text-stone-100 max-w-[180px] sm:max-w-[300px] text-left rounded-md px-1.5 py-0.5 ${
-                canRenameTitle
-                  ? 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05] cursor-text'
-                  : 'cursor-default'
-              }`}
-              title={canRenameTitle ? 'Click to rename thread' : title}
-            >
-              {title}
-            </button>
-          )}
-        </div>
+        {!sidebarOpen && canRenameTitle && (
+          <div className="flex items-center gap-2 min-w-0">
+            {editing ? (
+              <input
+                type="text"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onBlur={commitTitle}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') commitTitle()
+                  if (e.key === 'Escape') {
+                    setDraft(title)
+                    setEditing(false)
+                  }
+                }}
+                autoFocus
+                className="rounded-lg border border-quince-400/60 bg-white dark:bg-stone-900 px-2 py-0.5 text-sm font-medium text-stone-950 dark:text-white focus:outline-none max-w-[220px]"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => setEditing(true)}
+                className="truncate text-sm font-semibold text-stone-900 dark:text-stone-100 max-w-[180px] sm:max-w-[300px] text-left rounded-md px-1.5 py-0.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.05] cursor-text"
+                title="Click to rename thread"
+              >
+                {title}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="flex items-center gap-1.5 shrink-0">
@@ -156,18 +153,23 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
         </button>
 
-        {/* Sound Effects Mute Toggle */}
+        {/* Stop Speaking Control (active only while audio is playing) */}
         <button
           type="button"
-          onClick={toggleSound}
-          className="btn-interactive focus-ring p-2 rounded-xl text-stone-600 dark:text-stone-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
-          title={soundEnabled ? 'Mute UI & TTS chimes' : 'Unmute UI & TTS chimes'}
-          aria-label={soundEnabled ? 'Mute sound' : 'Unmute sound'}
+          onClick={onStopSpeaking}
+          disabled={!isSpeaking}
+          className={`btn-interactive focus-ring p-2 rounded-xl transition ${
+            isSpeaking
+              ? 'text-quince-600 dark:text-quince-400 bg-quince-400/15 hover:bg-quince-400/25'
+              : 'text-stone-300 dark:text-stone-600 cursor-default'
+          }`}
+          title={isSpeaking ? 'Stop speaking' : 'No audio playing'}
+          aria-label={isSpeaking ? 'Stop speaking' : 'No audio playing'}
         >
-          {soundEnabled ? (
-            <Volume2 className="h-4 w-4" />
+          {isSpeaking ? (
+            <Volume2 className="h-4 w-4 animate-pulse" />
           ) : (
-            <VolumeX className="h-4 w-4 text-stone-400" />
+            <VolumeX className="h-4 w-4" />
           )}
         </button>
 
@@ -190,7 +192,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           type="button"
           onClick={onOpenSettings}
           className="btn-interactive focus-ring p-2 rounded-xl text-stone-600 dark:text-stone-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
-          title="Settings & telemetry"
+          title="Settings"
           aria-label="Settings"
         >
           <Settings className="h-4 w-4" />

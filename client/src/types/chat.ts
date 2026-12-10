@@ -41,6 +41,7 @@ export interface ChatMessage {
   content: string
   createdAt: number
   isStreaming?: boolean
+  stopped?: boolean
   error?: string
   rtsiSteps?: RtsiStep[]
   awaitUser?: AwaitUserPrompt
@@ -72,6 +73,8 @@ export interface BasketSettings {
   retrieveChat: boolean
   retrieveNotes: boolean
   synthesizeSpeech: boolean
+  rtsiEnabled: boolean
+  cloud?: boolean
   temperature: number
   maxTokens: number
 }
@@ -79,6 +82,7 @@ export interface BasketSettings {
 export interface TelemetrySnapshot {
   basketReachable: boolean
   quinceReachable: boolean
+  bridgeConnected: boolean
   availableModels: string[]
   activeModel: string
   lastCheckedAt: number

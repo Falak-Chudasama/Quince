@@ -62,6 +62,32 @@ async def navigate_impl(tool_id: str, arguments: dict[str, Any] | None = None) -
     Extracted so it can be called directly in tests without going through
     the @mcp.tool() decorator machinery.
     """
+    # --- Bridge connectivity status check (does not start or alter RTSI session) ---
+    if tool_id == "root--browser--bridge-status":
+        try:
+            from quince_mcp.bridge.server import start_bridge
+            bridge = start_bridge()
+            return build_message(
+                message="Bridge status retrieved.",
+                result={
+                    "connected": bool(bridge.is_connected),
+                    "state": bridge.state,
+                    "connected_info": bridge.connected_info,
+                },
+                was_category_call=False,
+                terminate=False,
+                success=True,
+            )
+        except Exception as exc:
+            return build_message(
+                message=f"Bridge status unavailable: {exc}",
+                result={"connected": False, "state": "error"},
+                error=str(exc),
+                was_category_call=False,
+                terminate=False,
+                success=False,
+            )
+
     # --- Browser / RTSI delegation ---
     # All root--browser* ids are handled by the RTSI machine.
     if tool_id == "root--browser" or tool_id.startswith("root--browser--"):

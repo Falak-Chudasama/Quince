@@ -71,6 +71,9 @@ const handlers: Record<string, MethodHandler> = {
   'page.read_text': async (params) => {
     return await executeContentRead(params.tab_id, 'page.read_text', params);
   },
+  'page.screenshot': async (params) => {
+    return await captureTabScreenshot(params.tab_id);
+  },
 
   // Actions
   'act.click': async (params) => executeAction(params.tab_id, 'act.click', params),
@@ -91,6 +94,36 @@ async function executeContentRead(tabId: number, method: string, params: any): P
   }
   await ensureInjected(tabId);
   return await forwardToContent(tabId, method, params);
+}
+
+async function captureTabScreenshot(tabId: number): Promise<any> {
+  const controlled = await isTabControlled(tabId);
+  if (!controlled) {
+    throw new BridgeError('tab_not_controlled', `Tab ${tabId} is not controlled by Quince`);
+  }
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab || !tab.windowId) {
+    throw new BridgeError('tab_not_found', `Tab ${tabId} was not found.`);
+  }
+  if (!tab.active) {
+    await chrome.tabs.update(tabId, { active: true });
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+    format: 'jpeg',
+    quality: 70,
+  });
+  const prefix = 'data:image/jpeg;base64,';
+  const dataBase64 = dataUrl.startsWith(prefix)
+    ? dataUrl.slice(prefix.length)
+    : dataUrl.split(',', 2)[1] || '';
+  return {
+    ok: true,
+    mime_type: 'image/jpeg',
+    data_base64: dataBase64,
+    url: tab.url || '',
+    title: tab.title || '',
+  };
 }
 
 async function waitForTabComplete(tabId: number, maxMs: number = 3000): Promise<void> {
@@ -239,7 +272,10 @@ async function executeAction(tabId: number, method: string, params: any): Promis
 
 function forwardToContent(tabId: number, method: string, params: any): Promise<any> {
   return new Promise((resolve, reject) => {
-    chrome.tabs.sendMessage(tabId, { type: 'method_call', method, params }, (response) => {
+    const ref = typeof params?.ref === 'string' ? params.ref : '';
+    const isSubframeRef = /^f\d+\./.test(ref);
+    const options = isSubframeRef ? undefined : { frameId: 0 };
+    const cb = (response: any) => {
       if (chrome.runtime.lastError) {
         reject(new BridgeError('content_script_error', chrome.runtime.lastError.message));
         return;
@@ -253,7 +289,12 @@ function forwardToContent(tabId: number, method: string, params: any): Promise<a
       } else {
         resolve(response.result);
       }
-    });
+    };
+    if (options) {
+      chrome.tabs.sendMessage(tabId, { type: 'method_call', method, params }, options, cb);
+    } else {
+      chrome.tabs.sendMessage(tabId, { type: 'method_call', method, params }, cb);
+    }
   });
 }
 

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Quince Browser Bridge",
+  "name": "Quince",
   "version": "0.1.0",
-  "description": "Lets your local Quince assistant observe and operate this browser. Talks only to 127.0.0.1.",
+  "description": "Browser bridge for your local Quince assistant.",
   "minimum_chrome_version": "116",
   "permissions": [
     "tabs",
@@ -53,7 +53,11 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Quince"
+    "default_title": "Quince",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png"
+    }
   },
   "options_ui": {
     "page": "options.html",

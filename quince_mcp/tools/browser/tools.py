@@ -47,6 +47,15 @@ refresh_page = QuinceTool(
     },
 )
 
+take_screenshot = QuinceTool(
+    tool_id=f"{_B}--take-screenshot",
+    description=(
+        "CAPTURE A VISUAL SCREENSHOT OF THE CURRENT TAB. "
+        "Use when DOM refs are missing, unlabeled, obscured, or previous actions had NO_EFFECT."
+    ),
+    feedback="Captured screenshot of the current tab.",
+)
+
 find_in_page = QuinceTool(
     tool_id=f"{_B}--find-in-page",
     description=(
@@ -91,6 +100,15 @@ read_text = QuinceTool(
             "maximum": 12000,
         },
     },
+)
+
+take_screenshot = QuinceTool(
+    tool_id=f"{_B}--take-screenshot",
+    description=(
+        "CAPTURE A VISUAL SCREENSHOT OF THE CURRENT TAB. "
+        "Use when DOM refs are missing, unlabeled, obscured, or previous actions had NO_EFFECT."
+    ),
+    feedback="Captured screenshot of the current tab.",
 )
 
 
@@ -488,9 +506,9 @@ cross_question = QuinceTool(
     tool_id=f"{_B}--cross-question",
     description=(
         "PAUSE AND ASK THE USER ONE QUESTION. "
-        "Choose this when you need information only the user has (a choice, a missing detail, "
-        "a password or code, a confirmation) before you can go on. "
-        "The task is not ended; it resumes after the user answers. Do not use to chat."
+        "Choose this ONLY when blocked by something only the user knows (login/2FA/CAPTCHA, password/OTP, "
+        "ambiguous choice between products/options, or high-risk confirmation). "
+        "NEVER use cross-question to ask whether to press Enter, click Search/Submit, scroll, or dismiss a popup — call continue and perform those steps yourself."
     ),
     feedback="Waiting for the user's answer.",
     arguments={
@@ -534,7 +552,7 @@ browser = QuinceTool(
     ),
     children=[
         list_tabs, open_tab, use_current_tab, switch_tab, close_tab, navigate,
-        refresh_page, find_in_page, read_text,
+        refresh_page, find_in_page, read_text, take_screenshot,
         click, type_text, press_key, scroll, select_option, set_checked, hover,
         fill_form, wait,
         record_comparison, continue_tool, successful_termination, unsuccessful_termination,
@@ -558,6 +576,7 @@ browser_tool_tree: dict[str, QuinceTool] = {
     f"{_B}--refresh-page": refresh_page,
     f"{_B}--find-in-page": find_in_page,
     f"{_B}--read-text": read_text,
+    f"{_B}--take-screenshot": take_screenshot,
     f"{_B}--click": click,
     f"{_B}--type-text": type_text,
     f"{_B}--press-key": press_key,

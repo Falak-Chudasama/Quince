@@ -41,7 +41,11 @@ export const App: React.FC = () => {
     connectionState,
     turnState,
     isRecording,
+    isAudioPlaying,
+    bridgeConnected,
     micLevel,
+    subscribeStreamingContent,
+    getStreamingContent,
     sendText,
     sendAwaitUserAnswer,
     startVoice,
@@ -69,6 +73,7 @@ export const App: React.FC = () => {
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>({
     basketReachable: false,
     quinceReachable: false,
+    bridgeConnected: false,
     availableModels: [],
     activeModel: settings.model || '',
     lastCheckedAt: 0,
@@ -142,23 +147,39 @@ export const App: React.FC = () => {
     [playFailed, push, speakingMessageId, stopMessagePlayback],
   )
 
+  const isSpeaking =
+    isAudioPlaying || speakingMessageId !== null || turnState.phase === 'speaking'
+
+  const stopAllSpeaking = useCallback(() => {
+    stopMessagePlayback()
+    stopAudioPlayback()
+  }, [stopAudioPlayback, stopMessagePlayback])
+
+  const handleCancelAll = useCallback(() => {
+    playBack()
+    stopMessagePlayback()
+    stopAudioPlayback()
+    if (turnState.phase !== 'idle' || isRecording) {
+      cancelTurn()
+    }
+  }, [cancelTurn, isRecording, playBack, stopAudioPlayback, stopMessagePlayback, turnState.phase])
+
   const handleSendText = useCallback(
     (text: string) => {
       playEnter()
-      stopMessagePlayback()
+      stopAllSpeaking()
       const conv = ensureConversation(text)
       void sendText(text, conv.id, conv.messages, settings)
     },
-    [ensureConversation, playEnter, sendText, settings, stopMessagePlayback],
+    [ensureConversation, playEnter, sendText, settings, stopAllSpeaking],
   )
 
   const handleStartVoice = useCallback(() => {
     playEnter()
-    stopMessagePlayback()
-    stopAudioPlayback()
+    stopAllSpeaking()
     const conv = ensureConversation('Voice Session')
     void startVoice(conv.id, conv.messages, settings)
-  }, [ensureConversation, playEnter, settings, startVoice, stopAudioPlayback, stopMessagePlayback])
+  }, [ensureConversation, playEnter, settings, startVoice, stopAllSpeaking])
 
   const handleStopVoice = useCallback(() => {
     playBack()
@@ -240,10 +261,9 @@ export const App: React.FC = () => {
           setSettingsOpen(false)
           return
         }
-        if (turnState.phase !== 'idle' || isRecording) {
+        if (turnState.phase !== 'idle' || isRecording || isSpeaking) {
           e.preventDefault()
-          playBack()
-          cancelTurn()
+          handleCancelAll()
         }
         return
       }
@@ -273,9 +293,10 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [
-    cancelTurn,
+    handleCancelAll,
     handleNewChat,
     isRecording,
+    isSpeaking,
     playBack,
     playEnter,
     playScroll,
@@ -295,7 +316,6 @@ export const App: React.FC = () => {
         open={sidebarOpen}
         groups={groupedConversations}
         activeId={activeId}
-        telemetry={telemetry}
         onCloseMobile={() => setSidebarOpen(false)}
         onSelectConversation={(id) => {
           playScroll()
@@ -306,7 +326,6 @@ export const App: React.FC = () => {
         }}
         onNewChat={handleNewChat}
         onOpenSearch={() => setSearchOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
         onTogglePin={togglePinConversation}
         onRename={renameConversation}
         onDelete={(id) => {
@@ -322,12 +341,17 @@ export const App: React.FC = () => {
           sidebarOpen={sidebarOpen}
           connectionState={connectionState}
           turnPhase={turnState.phase}
+          isSpeaking={isSpeaking}
           onToggleSidebar={() => {
             playScroll()
             setSidebarOpen((prev) => !prev)
           }}
           onRenameTitle={(nextTitle) => {
             if (activeConversation) renameConversation(activeConversation.id, nextTitle)
+          }}
+          onStopSpeaking={() => {
+            playBack()
+            stopAllSpeaking()
           }}
           onOpenSettings={() => setSettingsOpen(true)}
           onReconnect={reconnectNow}
@@ -337,9 +361,7 @@ export const App: React.FC = () => {
           <div className="px-4 py-2 bg-stone-200/75 dark:bg-stone-900/90 border-b border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 text-stone-700 dark:text-stone-300">
               <WifiOff className="h-3.5 w-3.5 text-rose-500 shrink-0" />
-              <span>
-                Basket WebSocket is offline. Live voice &amp; RTSI events require a running Basket Core server; text messages will attempt HTTP SSE fallback.
-              </span>
+              <span>Offline — reconnecting…</span>
             </div>
             <button
               type="button"
@@ -367,6 +389,8 @@ export const App: React.FC = () => {
               turnPhase={turnState.phase}
               isRecording={isRecording}
               speakingMessageId={speakingMessageId}
+              subscribeStreamingContent={subscribeStreamingContent}
+              getStreamingContent={getStreamingContent}
               onCopy={() => push('success', 'Copied to clipboard', 1800)}
               onEditAndResend={handleEditAndResend}
               onRegenerate={handleRegenerate}
@@ -383,6 +407,8 @@ export const App: React.FC = () => {
           <ComposerDock
             turnPhase={turnState.phase}
             isRecording={isRecording}
+            isSpeaking={isSpeaking}
+            bridgeConnected={bridgeConnected ?? telemetry.bridgeConnected}
             micLevel={micLevel}
             transcriptPreview={turnState.transcriptPreview}
             settings={settings}
@@ -392,10 +418,8 @@ export const App: React.FC = () => {
             onSendText={handleSendText}
             onStartVoice={handleStartVoice}
             onStopVoice={handleStopVoice}
-            onCancelTurn={() => {
-              playBack()
-              cancelTurn()
-            }}
+            onStopSpeaking={stopAllSpeaking}
+            onCancelTurn={handleCancelAll}
           />
         </div>
       </main>

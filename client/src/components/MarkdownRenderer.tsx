@@ -83,7 +83,78 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ className, children }) => {
   )
 }
 
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
+const REMARK_PLUGINS = [remarkGfm, remarkBreaks]
+
+const MARKDOWN_COMPONENTS = {
+  code: ({ className: codeClass, children }: { className?: string; children?: React.ReactNode }) => (
+    <CodeBlock className={codeClass}>{children}</CodeBlock>
+  ),
+  p: ({ children }: { children?: React.ReactNode }) => <p className="mb-3 last:mb-0">{children}</p>,
+  h1: ({ children }: { children?: React.ReactNode }) => (
+    <h1 className="font-display text-lg font-semibold mt-4 mb-2 first:mt-0 text-stone-950 dark:text-white">
+      {children}
+    </h1>
+  ),
+  h2: ({ children }: { children?: React.ReactNode }) => (
+    <h2 className="font-display text-base font-semibold mt-4 mb-2 first:mt-0 text-stone-950 dark:text-white">
+      {children}
+    </h2>
+  ),
+  h3: ({ children }: { children?: React.ReactNode }) => (
+    <h3 className="text-sm font-semibold mt-3 mb-1.5 first:mt-0 text-stone-950 dark:text-white">
+      {children}
+    </h3>
+  ),
+  ul: ({ children }: { children?: React.ReactNode }) => (
+    <ul className="list-disc pl-5 mb-3 last:mb-0 space-y-1.5 marker:text-stone-400 dark:marker:text-stone-500">
+      {children}
+    </ul>
+  ),
+  ol: ({ children }: { children?: React.ReactNode }) => (
+    <ol className="list-decimal pl-5 mb-3 last:mb-0 space-y-1.5 marker:text-stone-500">
+      {children}
+    </ol>
+  ),
+  li: ({ children }: { children?: React.ReactNode }) => <li className="leading-relaxed">{children}</li>,
+  blockquote: ({ children }: { children?: React.ReactNode }) => (
+    <blockquote className="my-3 border-l-2 border-quince-400 pl-3.5 py-0.5 text-stone-600 dark:text-stone-300 italic">
+      {children}
+    </blockquote>
+  ),
+  a: ({ href, children }: { href?: string; children?: React.ReactNode }) => (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="text-quince-600 dark:text-quince-400 underline underline-offset-2 decoration-quince-400/50 hover:decoration-quince-400 transition"
+    >
+      {children}
+    </a>
+  ),
+  table: ({ children }: { children?: React.ReactNode }) => (
+    <div className="my-3 overflow-x-auto rounded-xl border border-black/[0.08] dark:border-white/[0.08]">
+      <table className="w-full text-left text-xs border-collapse">{children}</table>
+    </div>
+  ),
+  thead: ({ children }: { children?: React.ReactNode }) => (
+    <thead className="bg-stone-100/90 dark:bg-stone-850/90 border-b border-black/[0.06] dark:border-white/[0.08]">
+      {children}
+    </thead>
+  ),
+  th: ({ children }: { children?: React.ReactNode }) => (
+    <th className="px-3 py-2 font-semibold text-stone-700 dark:text-stone-200">
+      {children}
+    </th>
+  ),
+  td: ({ children }: { children?: React.ReactNode }) => (
+    <td className="px-3 py-2 border-t border-black/[0.05] dark:border-white/[0.06] text-stone-700 dark:text-stone-300">
+      {children}
+    </td>
+  ),
+  hr: () => <hr className="my-4 border-black/[0.06] dark:border-white/[0.08]" />,
+}
+
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
   content,
   className = '',
   isStreaming = false,
@@ -95,85 +166,18 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       className={`text-[15px] leading-[1.68] text-stone-900 dark:text-[#F3F4F1] break-words ${className}`}
     >
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkBreaks]}
+        remarkPlugins={REMARK_PLUGINS}
         urlTransform={safeUrlTransform}
-        components={{
-          code: ({ className: codeClass, children }) => (
-            <CodeBlock className={codeClass}>{children}</CodeBlock>
-          ),
-          p: ({ children }) => <p className="mb-3 last:mb-0">{children}</p>,
-          h1: ({ children }) => (
-            <h1 className="font-display text-lg font-semibold mt-4 mb-2 first:mt-0 text-stone-950 dark:text-white">
-              {children}
-            </h1>
-          ),
-          h2: ({ children }) => (
-            <h2 className="font-display text-base font-semibold mt-4 mb-2 first:mt-0 text-stone-950 dark:text-white">
-              {children}
-            </h2>
-          ),
-          h3: ({ children }) => (
-            <h3 className="text-sm font-semibold mt-3 mb-1.5 first:mt-0 text-stone-950 dark:text-white">
-              {children}
-            </h3>
-          ),
-          ul: ({ children }) => (
-            <ul className="list-disc pl-5 mb-3 last:mb-0 space-y-1.5 marker:text-stone-400 dark:marker:text-stone-500">
-              {children}
-            </ul>
-          ),
-          ol: ({ children }) => (
-            <ol className="list-decimal pl-5 mb-3 last:mb-0 space-y-1.5 marker:text-stone-500">
-              {children}
-            </ol>
-          ),
-          li: ({ children }) => <li className="leading-relaxed">{children}</li>,
-          blockquote: ({ children }) => (
-            <blockquote className="my-3 border-l-2 border-quince-400 pl-3.5 py-0.5 text-stone-600 dark:text-stone-300 italic">
-              {children}
-            </blockquote>
-          ),
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-quince-600 dark:text-quince-400 underline underline-offset-2 decoration-quince-400/50 hover:decoration-quince-400 transition"
-            >
-              {children}
-            </a>
-          ),
-          table: ({ children }) => (
-            <div className="my-3 overflow-x-auto rounded-xl border border-black/[0.08] dark:border-white/[0.08]">
-              <table className="w-full text-left text-xs border-collapse">{children}</table>
-            </div>
-          ),
-          thead: ({ children }) => (
-            <thead className="bg-stone-100/90 dark:bg-stone-850/90 border-b border-black/[0.06] dark:border-white/[0.08]">
-              {children}
-            </thead>
-          ),
-          th: ({ children }) => (
-            <th className="px-3 py-2 font-semibold text-stone-700 dark:text-stone-200">
-              {children}
-            </th>
-          ),
-          td: ({ children }) => (
-            <td className="px-3 py-2 border-t border-black/[0.05] dark:border-white/[0.06] text-stone-700 dark:text-stone-300">
-              {children}
-            </td>
-          ),
-          hr: () => <hr className="my-4 border-black/[0.06] dark:border-white/[0.08]" />,
-        }}
+        components={MARKDOWN_COMPONENTS}
       >
         {content}
       </ReactMarkdown>
       {isStreaming && (
         <span
-          className="inline-block w-2 h-4 ml-1 align-middle rounded-sm bg-quince-400 animate-pulse"
+          className="inline-block w-1.5 h-4 ml-1 align-middle rounded-sm bg-quince-400 animate-pulse"
           aria-hidden="true"
         />
       )}
     </div>
   )
-}
+})

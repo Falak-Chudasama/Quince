@@ -29,6 +29,7 @@ TOOL_CLASSES: dict[str, ToolClass] = {
     "refresh-page": ToolClass.READ,
     "find-in-page": ToolClass.READ,
     "read-text": ToolClass.READ,
+    "take-screenshot": ToolClass.READ,
 
     "open-tab": ToolClass.ACT,
     "use-current-tab": ToolClass.ACT,

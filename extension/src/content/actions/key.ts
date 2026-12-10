@@ -100,18 +100,41 @@ export function dispatchKeySequence(target: Element, parsed: ParsedKey): boolean
 
 export async function dispatchEnterWithFormFallback(el: Element, waitMs: number = 400): Promise<void> {
   const urlBefore = window.location.href;
+  const form = el.closest('form');
   let significantMutation = false;
+  let formSubmitted = false;
+
+  const onSubmit = () => {
+    formSubmitted = true;
+  };
+  if (typeof form?.addEventListener === 'function') {
+    form.addEventListener('submit', onSubmit);
+  }
+
+  const isAutocompleteNode = (node: Node | null): boolean => {
+    if (!node) return false;
+    const elem = typeof (node as Element).closest === 'function' ? (node as Element) : node.parentElement;
+    if (!elem || typeof elem.closest !== 'function') return false;
+    return Boolean(
+      elem.closest(
+        '[data-quince-overlay], [role="listbox"], [role="option"], [aria-autocomplete], [id*="autocomplete"], [class*="autocomplete"], [class*="suggestions"], [class*="s-suggestion"], .nav-flyout, #nav-flyout-searchAjax'
+      )
+    );
+  };
 
   const observer = new MutationObserver((mutations) => {
     for (const m of mutations) {
-      if ((m.target as Element)?.closest?.('[data-quince-overlay]')) {
+      if (isAutocompleteNode(m.target)) {
         continue;
       }
       if (m.type === 'childList' && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
-        significantMutation = true;
-        break;
+        const addedNonAc = Array.from(m.addedNodes || []).some((n) => !isAutocompleteNode(n));
+        if (addedNonAc) {
+          significantMutation = true;
+          break;
+        }
       }
-      if (m.type === 'attributes' && ['aria-expanded', 'hidden', 'open', 'class', 'style'].includes(m.attributeName || '')) {
+      if (m.type === 'attributes' && ['aria-expanded', 'hidden', 'open'].includes(m.attributeName || '')) {
         significantMutation = true;
         break;
       }
@@ -129,17 +152,20 @@ export async function dispatchEnterWithFormFallback(el: Element, waitMs: number 
 
   const start = Date.now();
   while (Date.now() - start < waitMs) {
-    if (window.location.href !== urlBefore || significantMutation) {
+    if (window.location.href !== urlBefore || formSubmitted) {
       break;
     }
     await new Promise((r) => setTimeout(r, 50));
   }
 
   observer.disconnect();
+  if (typeof form?.removeEventListener === 'function') {
+    form.removeEventListener('submit', onSubmit);
+  }
 
-  if (window.location.href === urlBefore && !significantMutation) {
-    const form = el.closest('form');
-    if (form) {
+  const hasActiveDescendant = Boolean(el.getAttribute('aria-activedescendant'));
+  if (window.location.href === urlBefore && !formSubmitted && !hasActiveDescendant) {
+    if (form && (!significantMutation || el.getAttribute('role') === 'searchbox' || el.getAttribute('type') === 'search' || Boolean(form.querySelector('input[type="submit"], button[type="submit"]')))) {
       const submitBtn = form.querySelector<HTMLElement>(
         'button[type="submit"]:not([disabled]), input[type="submit"]:not([disabled]), button:not([type]):not([disabled])'
       );

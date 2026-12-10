@@ -1,4 +1,5 @@
 import { bridgeClient } from './bridge.js';
+import { ensureKeepAliveAlarm, KEEPALIVE_ALARM_NAME } from './keepalive.js';
 import { log } from './logger.js';
 import { setupNetIdleTracking } from './net-idle.js';
 import { abortSession } from './session.js';
@@ -6,6 +7,37 @@ import { abortSession } from './session.js';
 log('info', 'sw', 'Quince background service worker starting up...');
 
 setupNetIdleTracking();
+ensureKeepAliveAlarm();
+
+// Register keepalive alarm listener at top-level so MV3 wakeups always trigger liveness check
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === KEEPALIVE_ALARM_NAME) {
+    bridgeClient.checkLiveness();
+  }
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  ensureKeepAliveAlarm();
+  void bridgeClient.connect();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  ensureKeepAliveAlarm();
+  void bridgeClient.connect();
+});
+
+// Popup & internal status queries
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === 'get_status') {
+    sendResponse(bridgeClient.getStatus());
+    return false;
+  }
+  if (msg?.type === 'reconnect_bridge') {
+    void bridgeClient.connect();
+    sendResponse({ ok: true });
+    return false;
+  }
+});
 
 // Listen for emergency stop command
 chrome.commands.onCommand.addListener(async (command) => {
@@ -19,9 +51,9 @@ chrome.commands.onCommand.addListener(async (command) => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && (changes.bridgePort || changes.bridgeToken)) {
     log('info', 'sw', 'Bridge settings updated; reconnecting...');
-    bridgeClient.connect();
+    void bridgeClient.connect();
   }
 });
 
 // Handle initial connection
-bridgeClient.connect();
+void bridgeClient.connect();

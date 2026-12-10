@@ -67,7 +67,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                 onClose()
               }
             }}
-            placeholder="Search titles and messages..."
+            placeholder="Search chats…"
             className="flex-1 bg-transparent text-sm text-stone-950 dark:text-white placeholder:text-stone-400 focus:outline-none"
           />
           <button
@@ -83,7 +83,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         <div className="max-h-80 overflow-y-auto p-2 space-y-1">
           {results.length === 0 ? (
             <div className="py-10 text-center text-xs text-stone-400 dark:text-stone-500">
-              No matching conversations found.
+              No results
             </div>
           ) : (
             results.map((conv) => (

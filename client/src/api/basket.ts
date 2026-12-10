@@ -54,6 +54,7 @@ export async function fetchTelemetrySnapshot(
 ): Promise<TelemetrySnapshot> {
   let basketReachable = false
   let quinceReachable = false
+  let bridgeConnected = false
   let availableModels: string[] = []
   let activeModel = currentModel
 
@@ -94,9 +95,20 @@ export async function fetchTelemetrySnapshot(
     quinceReachable = false
   }
 
+  try {
+    const res = await fetchWithTimeout(`${BASKET_API_URL}/rtsi/status`, {}, 2000)
+    if (res.ok) {
+      const data = await res.json()
+      bridgeConnected = Boolean(data?.bridge_connected)
+    }
+  } catch {
+    bridgeConnected = false
+  }
+
   return {
     basketReachable,
     quinceReachable,
+    bridgeConnected,
     availableModels,
     activeModel,
     lastCheckedAt: Date.now(),
@@ -143,7 +155,7 @@ export async function streamTextChatSse(
       const jsonStr = line.slice(5).trim()
       if (!jsonStr || jsonStr === '[DONE]') continue
       try {
-        const evt = JSON.parse(jsonStr) as { type?: string; data?: unknown }
+        const evt = JSON.parse(jsonStr) as { type?: string; data?: unknown; message?: unknown }
         if (evt.type === 'llm.token' && typeof evt.data === 'string') {
           handlers.onDelta(evt.data)
         } else if (evt.type === 'llm.final' && typeof evt.data === 'string') {
@@ -152,7 +164,9 @@ export async function streamTextChatSse(
           const msg =
             typeof evt.data === 'object' && evt.data && 'message' in evt.data
               ? String((evt.data as { message?: unknown }).message)
-              : 'Basket chat error'
+              : typeof evt.message === 'string' && evt.message
+                ? evt.message
+                : 'Something went wrong'
           handlers.onError(msg)
         }
       } catch {

@@ -1,132 +1,126 @@
 body {
-  width: 320px;
-  margin: 0;
-  padding: 16px;
-  background-color: #121212;
-  color: #e0e0e0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  width: 332px;
+  padding: 14px;
   font-size: 13px;
-  box-sizing: border-box;
 }
 
 .header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  border-bottom: 1px solid #282828;
-  padding-bottom: 12px;
-  margin-bottom: 14px;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 
 .logo {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
+}
+
+.logo-sm {
+  width: 32px;
+  height: 32px;
+  border-radius: 12px;
 }
 
 .logo h2 {
-  margin: 0;
   font-size: 15px;
-  font-weight: 600;
-  color: #fff;
+  line-height: 1.1;
 }
 
-.badge {
-  width: 10px;
-  height: 10px;
-  background: #f5b400;
-  border-radius: 3px;
+.card {
+  border-radius: 16px;
+  padding: 11px 13px;
+  margin-bottom: 10px;
 }
 
-.status-pill {
+.card-title {
   font-size: 11px;
   font-weight: 600;
-  padding: 3px 8px;
-  border-radius: 12px;
+  letter-spacing: 0.04em;
   text-transform: uppercase;
-}
-
-.status-pill.connected {
-  background: #1e3a1e;
-  color: #4ade80;
-  border: 1px solid #22c55e;
-}
-
-.status-pill.disconnected {
-  background: #3b1818;
-  color: #f87171;
-  border: 1px solid #ef4444;
-}
-
-.section {
-  margin-bottom: 14px;
-}
-
-.section-title {
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  color: #888;
+  color: var(--text-muted);
   margin-bottom: 8px;
 }
 
 .info-row {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  margin-bottom: 6px;
+  gap: 10px;
+  padding: 3px 0;
 }
 
 .label {
-  color: #888;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .value {
-  color: #ccc;
-  font-family: monospace;
+  font-size: 11px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .controls {
   display: flex;
+  align-items: center;
   gap: 8px;
-  margin-bottom: 14px;
+  margin-bottom: 10px;
 }
 
-.btn {
+.controls #pause-btn {
   flex: 1;
-  padding: 8px 12px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  border: none;
-  cursor: pointer;
-  transition: opacity 0.2s;
+  height: 36px;
+  padding: 0 14px;
 }
 
-.btn:hover {
-  opacity: 0.85;
-}
-
-.btn.warning {
-  background: #eab308;
-  color: #000;
-}
-
-.btn.secondary {
-  background: #2a2a2a;
-  color: #ddd;
+.icon-btn {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  flex-shrink: 0;
 }
 
 .tabs-list {
-  background: #1a1a1a;
-  border-radius: 6px;
-  padding: 8px;
-  max-height: 120px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 148px;
   overflow-y: auto;
 }
 
+.tab-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  background-color: var(--bg-subtle);
+}
+
+.tab-title {
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.release-btn {
+  padding: 3px 9px;
+  font-size: 11px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
 .empty {
-  color: #666;
-  font-style: italic;
+  font-size: 12px;
+  color: var(--text-muted);
   text-align: center;
-  padding: 8px;
+  padding: 6px 0;
 }

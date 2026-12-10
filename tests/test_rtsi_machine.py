@@ -583,3 +583,107 @@ async def test_recoverable_errors_do_not_terminate():
     assert res_oos["terminate"] is False
     assert res_oos["recoverable"] is True
     assert res_oos["result"]["error"] == "not_allowed_in_state"
+
+
+@pytest.mark.asyncio
+async def test_stall_escalation_uses_full_scope_captures_screenshot_and_keeps_exits_open():
+    snapshot_scopes: list[str] = []
+    bridge = MagicMock()
+    bridge.is_connected = True
+    bridge.connected_info = {"version": "1.0.0"}
+
+    async def fake_call(method, params, timeout=10.0):
+        if method == "tabs.list":
+            return {"tabs": [{"tab_id": 1, "url": "https://amazon.com", "title": "Amazon"}]}
+        if method == "tabs.open":
+            return {"tab_id": 1, "url": "https://amazon.com", "title": "Amazon"}
+        if method == "page.snapshot":
+            snapshot_scopes.append(str(params.get("scope", "viewport")))
+            return {
+                "tab_id": 1,
+                "generation": 1,
+                "text": "[e1] heading \"Amazon\"\n[e2] button \"Holiday\"\n[e3] link \"Deals\"",
+                "page": {"url": "https://amazon.com", "title": "Amazon"},
+                "observation_meta": {"url": "https://amazon.com", "state_fingerprint": "fp_static"},
+            }
+        if method == "page.screenshot":
+            return {
+                "ok": True,
+                "mime_type": "image/jpeg",
+                "data_base64": "AQID",
+                "url": "https://amazon.com",
+                "title": "Amazon",
+            }
+        if method.startswith("act."):
+            return {
+                "state_change": {
+                    "ok": True,
+                    "effect": "none",
+                    "no_visible_change": True,
+                    "summary_line": "Nothing changed",
+                    "wait": {"settled": True, "reason": "quiet", "elapsed_ms": 50},
+                    "dom": {"added": [], "removed": [], "changed": []},
+                    "before": {"url": "https://amazon.com"},
+                    "after": {"url": "https://amazon.com", "state_fingerprint": "fp_static"},
+                }
+            }
+        return {"ok": True}
+
+    bridge.call = AsyncMock(side_effect=fake_call)
+    machine = RtsiMachine(bridge=bridge, settings=BridgeSettings(judge_policy="conservative"))
+    await machine.handle("root--browser", {"goal": "Search Amazon"}, describe_root_fn=AsyncMock())
+    await machine.handle("root--browser--open-tab", {"url": "https://amazon.com"}, describe_root_fn=AsyncMock())
+    session = machine._sessions.active
+
+    # 1st NO_EFFECT click on e2 -> COMPARE -> JUDGE -> continue (still viewport)
+    await machine.handle("root--browser--click", {"ref": "e2"}, describe_root_fn=AsyncMock())
+    await machine.handle("root--browser--record-comparison", {"comparison": "No change"}, describe_root_fn=AsyncMock())
+    await machine.handle("root--browser--continue", {}, describe_root_fn=AsyncMock())
+    assert session.stall_level == 0
+    assert snapshot_scopes[-1] == "viewport"
+
+    # 2nd consecutive NO_EFFECT click on e3 -> stall_level 1 -> continue escalates snapshot to "full" + keeps exits open
+    await machine.handle("root--browser--click", {"ref": "e3"}, describe_root_fn=AsyncMock())
+    await machine.handle("root--browser--record-comparison", {"comparison": "Still no change"}, describe_root_fn=AsyncMock())
+    res_cont2 = await machine.handle("root--browser--continue", {}, describe_root_fn=AsyncMock())
+    assert session.stall_level == 1
+    assert session.exits_open is True
+    assert snapshot_scopes[-1] == "full"
+    assert "[RECOVERY]" in res_cont2["result"]["observation"]
+
+    # 3rd consecutive NO_EFFECT press-key -> stall_level 2 -> after COMPARE/JUDGE/continue, screenshot attached on DECIDE
+    await machine.handle("root--browser--press-key", {"key": "Tab"}, describe_root_fn=AsyncMock())
+    assert session.stall_level == 2
+    await machine.handle("root--browser--record-comparison", {"comparison": "Still unchanged"}, describe_root_fn=AsyncMock())
+    res_cont3 = await machine.handle("root--browser--continue", {}, describe_root_fn=AsyncMock())
+    assert "rtsi_screenshot" in res_cont3
+    assert res_cont3["rtsi_screenshot"]["data_base64"] == "AQID"
+
+
+@pytest.mark.asyncio
+async def test_take_screenshot_tool_and_consecutive_read_guard():
+    bridge = create_fake_bridge()
+    async def side_effect(method, params, timeout=10.0):
+        if method == "page.screenshot":
+            return {"ok": True, "mime_type": "image/jpeg", "data_base64": "AQID", "url": "https://example.com", "title": "Ex"}
+        return {
+            "tabs": [{"tab_id": 1, "url": "https://example.com", "title": "Ex"}],
+            "tab_id": 1,
+            "text": "[e1] button \"Go\"\n[e2] link \"Home\"",
+            "page": {"url": "https://example.com", "title": "Ex"},
+        }
+    bridge.call = AsyncMock(side_effect=side_effect)
+    machine = RtsiMachine(bridge=bridge, settings=BridgeSettings())
+    await machine.handle("root--browser", {}, describe_root_fn=AsyncMock())
+    await machine.handle("root--browser--open-tab", {"url": "https://example.com"}, describe_root_fn=AsyncMock())
+    session = machine._sessions.active
+
+    res_shot = await machine.handle("root--browser--take-screenshot", {}, describe_root_fn=AsyncMock())
+    assert res_shot["success"] is True
+    assert res_shot["rtsi_screenshot"]["data_base64"] == "AQID"
+
+    await machine.handle("root--browser--find-in-page", {"query": "Search"}, describe_root_fn=AsyncMock())
+    await machine.handle("root--browser--refresh-page", {}, describe_root_fn=AsyncMock())
+    assert session.consecutive_read_count == 3
+    assert session.stall_level >= 1
+    assert "Multiple consecutive READ" in session.recovery_directive

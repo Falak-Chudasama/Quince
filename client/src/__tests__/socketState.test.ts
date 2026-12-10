@@ -182,4 +182,50 @@ describe('turnRuntimeReducer', () => {
     expect(state.phase).toBe('idle')
     expect(state.lastError).toEqual({ code: 'llm_failed', message: 'Model timed out' })
   })
+
+  it('resets active state on ws_disconnected and parses top-level error fields', () => {
+    let state = turnRuntimeReducer(INITIAL_TURN_STATE, {
+      type: 'begin_turn',
+      conversationId: 'chat_4',
+      assistantMessageId: 'msg_4',
+      mode: 'text',
+    })
+    expect(state.phase).toBe('thinking')
+
+    state = turnRuntimeReducer(state, {
+      type: 'ws_disconnected',
+    })
+    expect(state.phase).toBe('idle')
+    expect(state.rtsiActive).toBe(false)
+
+    state = turnRuntimeReducer(
+      { ...state, phase: 'thinking', activeAssistantMessageId: 'msg_5' },
+      {
+        type: 'ws_event',
+        event: {
+          type: 'error',
+          code: 'extension_not_connected',
+          message: 'Chrome extension not connected',
+        },
+      },
+    )
+    expect(state.phase).toBe('idle')
+    expect(state.lastError).toEqual({
+      code: 'extension_not_connected',
+      message: 'Chrome extension not connected',
+    })
+
+    state = turnRuntimeReducer(
+      {
+        ...state,
+        phase: 'rtsi',
+        rtsiActive: true,
+        rtsiSteps: [{ id: 's1', kind: 'info', label: 'Opening amazon.in…', status: 'running', timestamp: 1 }],
+      },
+      { type: 'turn_reset' },
+    )
+    expect(state.phase).toBe('idle')
+    expect(state.rtsiActive).toBe(false)
+    expect(state.rtsiSteps[0]?.status).toBe('completed')
+  })
 })

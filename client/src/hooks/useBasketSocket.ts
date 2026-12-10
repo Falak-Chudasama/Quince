@@ -18,6 +18,11 @@ import {
 } from '../api/basketSocketState'
 import { createId } from '../lib/utils'
 
+export interface StreamingPayload {
+  messageId: string
+  content: string
+}
+
 interface UseBasketSocketOptions {
   onAppendMessage: (conversationId: string, message: ChatMessage) => void
   onUpdateMessage: (
@@ -42,6 +47,8 @@ export function useBasketSocket({
   const [turnState, dispatch] = useReducer(turnRuntimeReducer, INITIAL_TURN_STATE)
   const [micLevel, setMicLevel] = useState(0)
   const [isRecording, setIsRecording] = useState(false)
+  const [isAudioPlaying, setIsAudioPlaying] = useState(false)
+  const [bridgeConnected, setBridgeConnected] = useState<boolean | null>(null)
 
   // Keep latest callbacks in a ref so connect/useEffect never tear down the WS on re-render.
   const callbacksRef = useRef<UseBasketSocketOptions>({
@@ -66,6 +73,10 @@ export function useBasketSocket({
   const micRef = useRef<MicCaptureController | null>(null)
   const sseAbortRef = useRef<AbortController | null>(null)
   const playerRef = useRef<PcmStreamPlayer | null>(null)
+  const acceptAudioRef = useRef(true)
+  const streamingContentRef = useRef<StreamingPayload | null>(null)
+  const streamingListenersRef = useRef<Set<(payload: StreamingPayload | null) => void>>(new Set())
+  const rafFlushRef = useRef<number | null>(null)
   const turnStateRef = useRef(turnState)
   const voiceTurnTargetRef = useRef<{
     conversationId: string
@@ -80,11 +91,67 @@ export function useBasketSocket({
   }, [turnState])
 
   if (!playerRef.current && typeof window !== 'undefined') {
-    playerRef.current = new PcmStreamPlayer()
+    playerRef.current = new PcmStreamPlayer((playing) => {
+      if (mountedRef.current) {
+        setIsAudioPlaying(playing)
+      }
+    })
   }
 
+  const notifyStreamingListeners = useCallback((payload: StreamingPayload | null) => {
+    streamingContentRef.current = payload
+    for (const listener of streamingListenersRef.current) {
+      listener(payload)
+    }
+  }, [])
+
+  const cancelPendingRafFlush = useCallback(() => {
+    if (rafFlushRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(rafFlushRef.current)
+      rafFlushRef.current = null
+    }
+  }, [])
+
+  const scheduleStreamingFlush = useCallback(
+    (messageId: string, content: string) => {
+      streamingContentRef.current = { messageId, content }
+      if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+        notifyStreamingListeners({ messageId, content })
+        return
+      }
+      if (rafFlushRef.current !== null) return
+      rafFlushRef.current = window.requestAnimationFrame(() => {
+        rafFlushRef.current = null
+        notifyStreamingListeners(streamingContentRef.current)
+      })
+    },
+    [notifyStreamingListeners],
+  )
+
+  const subscribeStreamingContent = useCallback(
+    (listener: (payload: StreamingPayload | null) => void) => {
+      streamingListenersRef.current.add(listener)
+      return () => {
+        streamingListenersRef.current.delete(listener)
+      }
+    },
+    [],
+  )
+
+  const getStreamingContent = useCallback(
+    (messageId: string): string | null => {
+      const curr = streamingContentRef.current
+      return curr && curr.messageId === messageId ? curr.content : null
+    },
+    [],
+  )
+
   const syncAssistantMessage = useCallback(
-    (next: ReturnType<typeof turnRuntimeReducer>, streaming: boolean, error?: string) => {
+    (
+      next: ReturnType<typeof turnRuntimeReducer>,
+      streaming: boolean,
+      options?: { error?: string; stopped?: boolean },
+    ) => {
       if (!next.activeConversationId || !next.activeAssistantMessageId) return
       callbacksRef.current.onUpdateMessage(
         next.activeConversationId,
@@ -93,7 +160,8 @@ export function useBasketSocket({
           ...msg,
           content: next.assistantBuffer || msg.content,
           isStreaming: streaming,
-          error: error ?? msg.error,
+          stopped: options?.stopped ?? msg.stopped,
+          error: options?.error ?? msg.error,
           rtsiSteps: next.rtsiSteps,
           spokenPhrases: next.spokenPhrases,
           awaitUser: next.awaitUser ?? msg.awaitUser,
@@ -103,9 +171,52 @@ export function useBasketSocket({
     [],
   )
 
+  const resetActiveTurnInFinally = useCallback(
+    (errorMessage?: string) => {
+      const prev = turnStateRef.current
+      if (prev.phase === 'idle') return
+      const next = turnRuntimeReducer(prev, { type: 'turn_reset' })
+      turnStateRef.current = next
+      dispatch({ type: 'turn_reset' })
+      syncAssistantMessage(next, false, errorMessage ? { error: errorMessage } : undefined)
+      voiceTurnTargetRef.current = null
+    },
+    [syncAssistantMessage],
+  )
+
   const handleParsedEvent = useCallback(
     (evt: IncomingBasketEvent) => {
       const prev = turnStateRef.current
+
+      if (evt.type === 'llm.token') {
+        const next = turnRuntimeReducer(prev, { type: 'ws_event', event: evt })
+        turnStateRef.current = next
+        if (next.activeAssistantMessageId) {
+          scheduleStreamingFlush(next.activeAssistantMessageId, next.assistantBuffer)
+        }
+        return
+      }
+
+      if (evt.type === 'rtsi.bridge_status') {
+        const dataObj =
+          typeof evt.data === 'object' && evt.data !== null
+            ? (evt.data as Record<string, unknown>)
+            : null
+        if (dataObj && 'connected' in dataObj) {
+          setBridgeConnected(Boolean(dataObj.connected))
+        }
+        return
+      }
+
+      if (evt.type === 'tts.error') {
+        const msg =
+          typeof evt.data === 'object' && evt.data && 'message' in evt.data
+            ? String((evt.data as { message?: unknown }).message)
+            : 'TTS unavailable'
+        callbacksRef.current.onNotifyError?.(msg)
+        return
+      }
+
       const next = turnRuntimeReducer(prev, { type: 'ws_event', event: evt })
       turnStateRef.current = next
       dispatch({ type: 'ws_event', event: evt })
@@ -127,29 +238,38 @@ export function useBasketSocket({
 
       if (
         evt.type === 'rtsi.session' ||
+        evt.type === 'rtsi.status' ||
         evt.type === 'rtsi.speak' ||
         evt.type === 'rtsi.await_user' ||
-        evt.type === 'llm.token' ||
-        evt.type === 'llm.final' ||
         evt.type === 'rtsi.ended'
       ) {
         syncAssistantMessage(next, true)
+      } else if (evt.type === 'llm.final') {
+        cancelPendingRafFlush()
+        notifyStreamingListeners(null)
+        syncAssistantMessage(next, true)
       } else if (evt.type === 'pipeline.completed') {
+        cancelPendingRafFlush()
+        notifyStreamingListeners(null)
         syncAssistantMessage(next, false)
         voiceTurnTargetRef.current = null
         callbacksRef.current.onTurnCompleted?.()
       } else if (evt.type === 'cancelled') {
-        syncAssistantMessage(next, false)
+        cancelPendingRafFlush()
+        notifyStreamingListeners(null)
+        syncAssistantMessage(next, false, { stopped: true })
         voiceTurnTargetRef.current = null
       } else if (evt.type === 'error') {
-        const errMsg = next.lastError?.message || 'Basket WebSocket error'
-        syncAssistantMessage(next, false, errMsg)
+        cancelPendingRafFlush()
+        notifyStreamingListeners(null)
+        const errMsg = next.lastError?.message || 'Something went wrong'
+        syncAssistantMessage(next, false, { error: errMsg })
         voiceTurnTargetRef.current = null
         callbacksRef.current.onNotifyError?.(errMsg)
         callbacksRef.current.onErrorSound?.()
       }
     },
-    [syncAssistantMessage],
+    [cancelPendingRafFlush, notifyStreamingListeners, scheduleStreamingFlush, syncAssistantMessage],
   )
 
   const connect = useCallback(() => {
@@ -188,13 +308,17 @@ export function useBasketSocket({
       ws.onmessage = async (event: MessageEvent) => {
         if (!mountedRef.current || wsRef.current !== ws) return
         if (event.data instanceof ArrayBuffer) {
-          playerRef.current?.enqueuePcm16(event.data)
+          if (acceptAudioRef.current) {
+            playerRef.current?.enqueuePcm16(event.data)
+          }
           return
         }
         if (typeof Blob !== 'undefined' && event.data instanceof Blob) {
           const buf = await event.data.arrayBuffer()
           if (!mountedRef.current || wsRef.current !== ws) return
-          playerRef.current?.enqueuePcm16(buf)
+          if (acceptAudioRef.current) {
+            playerRef.current?.enqueuePcm16(buf)
+          }
           return
         }
         if (typeof event.data === 'string') {
@@ -219,6 +343,19 @@ export function useBasketSocket({
           pingTimerRef.current = null
         }
         wsRef.current = null
+        if (turnStateRef.current.phase !== 'idle') {
+          cancelPendingRafFlush()
+          notifyStreamingListeners(null)
+          micRef.current?.stop()
+          micRef.current = null
+          setIsRecording(false)
+          setMicLevel(0)
+          const next = turnRuntimeReducer(turnStateRef.current, { type: 'ws_disconnected' })
+          turnStateRef.current = next
+          dispatch({ type: 'ws_disconnected' })
+          syncAssistantMessage(next, false, { error: 'Connection lost' })
+          voiceTurnTargetRef.current = null
+        }
         const attempt = reconnectAttemptRef.current + 1
         reconnectAttemptRef.current = attempt
         setConnectionState(attempt <= 1 ? 'reconnecting' : 'disconnected')
@@ -266,27 +403,37 @@ export function useBasketSocket({
 
       if (turnStateRef.current.phase === 'awaiting_user') {
         const ws = wsRef.current
+        const next = turnRuntimeReducer(turnStateRef.current, {
+          type: 'mark_await_user_answered',
+          answer: trimmed,
+        })
+        turnStateRef.current = next
         dispatch({ type: 'mark_await_user_answered', answer: trimmed })
-        if (
-          turnStateRef.current.activeAssistantMessageId &&
-          turnStateRef.current.activeConversationId
-        ) {
-          callbacksRef.current.onUpdateMessage(
-            turnStateRef.current.activeConversationId,
-            turnStateRef.current.activeAssistantMessageId,
-            (m) => ({
-              ...m,
-              awaitUser: m.awaitUser
-                ? { ...m.awaitUser, status: 'answered', answer: trimmed }
-                : undefined,
-            }),
-          )
-        }
+        syncAssistantMessage(next, true)
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'await_user_response', answer: trimmed }))
+        } else {
+          resetActiveTurnInFinally('Connection lost')
+          callbacksRef.current.onNotifyError?.('Connection lost')
         }
         return
       }
+
+      if (turnStateRef.current.phase !== 'idle') {
+        cancelPendingRafFlush()
+        notifyStreamingListeners(null)
+        sseAbortRef.current?.abort()
+        sseAbortRef.current = null
+        const prev = turnStateRef.current
+        const cancelledPrev = turnRuntimeReducer(prev, { type: 'local_cancel' })
+        turnStateRef.current = cancelledPrev
+        syncAssistantMessage(cancelledPrev, false, { stopped: true })
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'cancel' }))
+        }
+      }
+      acceptAudioRef.current = true
+      playerRef.current?.stopAll()
 
       const userMsg: ChatMessage = {
         id: createId('msg'),
@@ -318,14 +465,19 @@ export function useBasketSocket({
       turnStateRef.current = turnRuntimeReducer(turnStateRef.current, beginAction)
       dispatch(beginAction)
 
-      const llmMessages = history.slice(-16).map((m) => ({
-        role: m.role,
-        content: m.content,
-      }))
+      const llmMessages = history
+        .filter((m) => !m.error && m.content.trim().length > 0)
+        .slice(-16)
+        .map((m) => ({
+          role: m.role,
+          content: m.content,
+        }))
 
       const requestPayload = {
         type: 'text_input',
         application: 'quince',
+        mode: settings.rtsiEnabled ? 'rtsi' : 'auto',
+        cloud: Boolean(settings.cloud),
         text: trimmed,
         synthesize_speech: settings.synthesizeSpeech,
         chat_id: conversationId,
@@ -378,9 +530,10 @@ export function useBasketSocket({
         if (sseAbortRef.current === abort) {
           sseAbortRef.current = null
         }
+        resetActiveTurnInFinally()
       }
     },
-    [handleParsedEvent],
+    [handleParsedEvent, resetActiveTurnInFinally],
   )
 
   const sendAwaitUserAnswer = useCallback((answer: string) => {
@@ -424,6 +577,18 @@ export function useBasketSocket({
       }
 
       const awaitingUser = turnStateRef.current.phase === 'awaiting_user'
+      if (turnStateRef.current.phase !== 'idle' && !awaitingUser) {
+        cancelPendingRafFlush()
+        notifyStreamingListeners(null)
+        sseAbortRef.current?.abort()
+        sseAbortRef.current = null
+        const prev = turnStateRef.current
+        const cancelledPrev = turnRuntimeReducer(prev, { type: 'local_cancel' })
+        turnStateRef.current = cancelledPrev
+        syncAssistantMessage(cancelledPrev, false, { stopped: true })
+        ws.send(JSON.stringify({ type: 'cancel' }))
+      }
+      acceptAudioRef.current = true
       playerRef.current?.stopAll()
 
       let userMessageId: string | null = null
@@ -472,6 +637,8 @@ export function useBasketSocket({
           JSON.stringify({
             type: 'start',
             application: 'quince',
+            mode: settings.rtsiEnabled ? 'rtsi' : 'auto',
+            cloud: Boolean(settings.cloud),
             stream: true,
             sample_rate: 16000,
             chat_id: conversationId,
@@ -479,10 +646,13 @@ export function useBasketSocket({
             retrieve_notes: settings.retrieveNotes,
             llm: {
               model: settings.model || undefined,
-              messages: history.slice(-16).map((m) => ({
-                role: m.role,
-                content: m.content,
-              })),
+              messages: history
+                .filter((m) => !m.error && m.content.trim().length > 0)
+                .slice(-16)
+                .map((m) => ({
+                  role: m.role,
+                  content: m.content,
+                })),
               temperature: settings.temperature,
               max_tokens: settings.maxTokens,
               abstracted: true,
@@ -506,13 +676,13 @@ export function useBasketSocket({
       } catch (err) {
         setIsRecording(false)
         setMicLevel(0)
-        callbacksRef.current.onNotifyError?.(
-          err instanceof Error ? err.message : 'Unable to access microphone.',
-        )
+        const errMsg = err instanceof Error ? err.message : 'Unable to access microphone.'
+        resetActiveTurnInFinally(errMsg)
+        callbacksRef.current.onNotifyError?.(errMsg)
         callbacksRef.current.onErrorSound?.()
       }
     },
-    [],
+    [resetActiveTurnInFinally],
   )
 
   const stopVoice = useCallback(() => {
@@ -527,6 +697,9 @@ export function useBasketSocket({
   }, [])
 
   const cancelTurn = useCallback(() => {
+    acceptAudioRef.current = false
+    cancelPendingRafFlush()
+    notifyStreamingListeners(null)
     micRef.current?.stop()
     micRef.current = null
     setIsRecording(false)
@@ -544,10 +717,12 @@ export function useBasketSocket({
     const next = turnRuntimeReducer(prev, { type: 'local_cancel' })
     turnStateRef.current = next
     dispatch({ type: 'local_cancel' })
-    syncAssistantMessage(next, false)
-  }, [syncAssistantMessage])
+    syncAssistantMessage(next, false, { stopped: true })
+    voiceTurnTargetRef.current = null
+  }, [cancelPendingRafFlush, notifyStreamingListeners, syncAssistantMessage])
 
   const stopAudioPlayback = useCallback(() => {
+    acceptAudioRef.current = false
     playerRef.current?.stopAll()
   }, [])
 
@@ -573,7 +748,11 @@ export function useBasketSocket({
     connectionState,
     turnState,
     isRecording,
+    isAudioPlaying,
+    bridgeConnected,
     micLevel,
+    subscribeStreamingContent,
+    getStreamingContent,
     sendText,
     sendAwaitUserAnswer,
     startVoice,

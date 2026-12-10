@@ -2,51 +2,82 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Quince Bridge Options</title>
+  <title>Quince · Settings</title>
+  <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="options.css">
 </head>
 <body>
-  <div class="container">
-    <div class="header">
-      <div class="badge"></div>
-      <h1>Quince Bridge Settings</h1>
-    </div>
-
-    <form id="settings-form">
-      <div class="field">
-        <label for="bridge-port">Bridge Port</label>
-        <input type="number" id="bridge-port" value="7100" min="1024" max="65535">
-        <div class="hint">The port the local Quince MCP bridge server listens on (default 7100).</div>
+  <main class="page">
+    <header class="header">
+      <div class="brand">
+        <div class="logo-badge logo-lg">
+          <img src="icons/quince-icon.svg" alt="Quince" width="24" height="24">
+        </div>
+        <div>
+          <h1 class="brand-title">Quince</h1>
+          <div class="subtitle">Chrome Extension Settings</div>
+        </div>
       </div>
-
-      <div class="field">
-        <label for="bridge-token">Bridge Token</label>
-        <input type="password" id="bridge-token" placeholder="Paste bridge token from Quince">
-        <div class="hint">Found in quince_mcp/bridge/.bridge_token or terminal log output.</div>
+      <div id="live-pill" class="status-pill disconnected">
+        <span class="dot"></span>
+        <span id="live-label">Checking…</span>
       </div>
+    </header>
 
-      <div class="field checkbox">
-        <input type="checkbox" id="risk-gate" checked>
-        <label for="risk-gate">Enable Risk Gate (Require confirmation for sensitive actions like send/submit/delete)</label>
-      </div>
+    <form id="settings-form" class="stack">
+      <section class="surface-card card">
+        <h2 class="section-label">Bridge</h2>
 
-      <div class="field">
-        <label for="blocked-hosts">Blocked Hosts (one per line)</label>
-        <textarea id="blocked-hosts" rows="3" placeholder="chromewebstore.google.com"></textarea>
-      </div>
+        <div class="grid-two">
+          <div class="field">
+            <label for="bridge-port">Port</label>
+            <input type="number" id="bridge-port" class="focus-ring mono" value="7100" min="1024" max="65535">
+          </div>
 
-      <div class="field">
-        <label for="sensitive-hosts">Sensitive Hosts (always prompt confirmation)</label>
-        <textarea id="sensitive-hosts" rows="3" placeholder="banking.example.com"></textarea>
-      </div>
+          <div class="field">
+            <label for="bridge-token">Bridge Token</label>
+            <div class="token-wrap">
+              <input type="password" id="bridge-token" class="focus-ring mono" placeholder="Paste token">
+              <button type="button" id="toggle-token-btn" class="token-eye focus-ring" title="Show or hide token" aria-label="Show token">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="hint mono">Token file: quince_mcp/bridge/.bridge_token</div>
+      </section>
+
+      <section class="surface-card card">
+        <h2 class="section-label">Safety &amp; Hosts</h2>
+
+        <label class="toggle-row" for="risk-gate">
+          <span>
+            <span class="toggle-title">Risk Gate</span>
+            <span class="toggle-sub">Ask before send, submit, pay, or delete actions</span>
+          </span>
+          <input type="checkbox" id="risk-gate" class="switch-input" checked>
+        </label>
+
+        <div class="grid-two hosts-grid">
+          <div class="field">
+            <label for="blocked-hosts">Blocked hosts</label>
+            <textarea id="blocked-hosts" class="focus-ring mono" rows="3" placeholder="chromewebstore.google.com"></textarea>
+          </div>
+
+          <div class="field">
+            <label for="sensitive-hosts">Sensitive hosts</label>
+            <textarea id="sensitive-hosts" class="focus-ring mono" rows="3" placeholder="banking.example.com"></textarea>
+          </div>
+        </div>
+      </section>
 
       <div class="actions">
         <button type="submit" class="btn primary">Save Settings</button>
         <button type="button" id="test-btn" class="btn secondary">Test Connection</button>
+        <div id="status-msg" class="status-msg"></div>
       </div>
-      <div id="status-msg" class="status-msg"></div>
     </form>
-  </div>
+  </main>
 
   <script src="options.js"></script>
 </body>

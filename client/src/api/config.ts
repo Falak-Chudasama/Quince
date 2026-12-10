@@ -48,6 +48,8 @@ export const DEFAULT_SETTINGS = {
   retrieveChat: true,
   retrieveNotes: true,
   synthesizeSpeech: false,
+  rtsiEnabled: false,
+  cloud: false,
   temperature: 0.3,
   maxTokens: 2048,
 }

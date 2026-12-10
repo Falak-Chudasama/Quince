@@ -65,6 +65,10 @@ class RtsiSession:
     action_history: list[tuple[str, str, str, str]] = field(default_factory=list)
     blocked_dead_actions: set[tuple[str, str, str]] = field(default_factory=set)
     recovery_directive: str = ""
+    consecutive_read_count: int = 0
+    stall_level: int = 0
+    url_checkpoints: list[str] = field(default_factory=list)
+    pending_screenshot: dict[str, Any] | None = None
     pending: PendingUser | None = None
     repeat_counter: dict[str, int] = field(default_factory=dict)  # sig -> count
     started_at: float = field(default_factory=time.time)
@@ -73,6 +77,25 @@ class RtsiSession:
 
     def touch(self) -> None:
         self.last_activity = time.time()
+
+    def record_url_checkpoint(self, url: str) -> None:
+        clean = (url or "").strip()
+        if not clean or clean.startswith(("about:", "chrome:")):
+            return
+        if not self.url_checkpoints or self.url_checkpoints[-1] != clean:
+            self.url_checkpoints.append(clean)
+            if len(self.url_checkpoints) > 8:
+                self.url_checkpoints = self.url_checkpoints[-8:]
+
+    def is_oscillating(self) -> bool:
+        """Detect A -> B -> A -> B cycling without forward navigation/DOM progress."""
+        if len(self.action_history) < 4:
+            return False
+        a, b, c, d = self.action_history[-4:]
+        is_cycle = (a[0], a[1]) == (c[0], c[1]) and (b[0], b[1]) == (d[0], d[1]) and (a[0], a[1]) != (b[0], b[1])
+        if not is_cycle:
+            return False
+        return all(x[2] in ("NO_EFFECT", "SCROLLED") for x in (a, b, c, d))
 
     def record_rolling_action(
         self,

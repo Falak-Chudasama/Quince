@@ -7,6 +7,8 @@ import { AwaitUserCard } from '../components/AwaitUserCard'
 import { RtsiTimelineCard } from '../components/RtsiTimelineCard'
 import { WelcomeEmptyState } from '../components/WelcomeEmptyState'
 import { Navbar } from '../components/Navbar'
+import { ComposerDock } from '../components/ComposerDock'
+import { DEFAULT_SETTINGS } from '../api/config'
 import { ThemeProvider } from '../context/ThemeContext'
 import { useBasketSocket } from '../hooks/useBasketSocket'
 
@@ -122,7 +124,7 @@ describe('Quince UI component smoke tests', () => {
       }),
     )
     expect(emptyEl.textContent).toContain('Quince')
-    expect(emptyEl.textContent).toContain('Offline mode')
+    expect(emptyEl.textContent).toContain('Open Amazon in Chrome')
     const firstSuggestion = emptyEl.querySelector('button')
     expect(firstSuggestion).not.toBeNull()
     act(() => {
@@ -211,5 +213,34 @@ describe('Quince UI component smoke tests', () => {
       ;(globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = origWs
       window.localStorage.removeItem('quince_theme_preference')
     }
+  })
+
+  it('renders Cloud toggle pill in ComposerDock and updates cloud setting', () => {
+    const onUpdateSettings = vi.fn()
+    const { container, unmount } = mount(
+      React.createElement(ComposerDock, {
+        turnPhase: 'idle',
+        isRecording: false,
+        micLevel: 0,
+        transcriptPreview: '',
+        settings: DEFAULT_SETTINGS,
+        onUpdateSettings,
+        onSendText: vi.fn(),
+        onStartVoice: vi.fn(),
+        onStopVoice: vi.fn(),
+        onCancelTurn: vi.fn(),
+      }),
+    )
+
+    const buttons = Array.from(container.querySelectorAll('button'))
+    const cloudBtn = buttons.find((b) => b.textContent?.trim() === 'Cloud')
+    expect(cloudBtn).toBeDefined()
+    expect(cloudBtn?.getAttribute('aria-pressed')).toBe('false')
+
+    act(() => {
+      cloudBtn?.click()
+    })
+    expect(onUpdateSettings).toHaveBeenCalledWith({ cloud: true })
+    unmount()
   })
 })

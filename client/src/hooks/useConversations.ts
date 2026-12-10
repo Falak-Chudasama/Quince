@@ -1,9 +1,18 @@
-import { useState, useCallback, useMemo, useEffect } from 'react'
+import { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import { ChatMessage, Conversation, ConversationGroup } from '../types/chat'
 import { createId, deriveConversationTitle } from '../lib/utils'
 
 const CONVERSATIONS_STORAGE_KEY = 'quince_conversations_v1'
 const ACTIVE_ID_STORAGE_KEY = 'quince_active_conversation_v1'
+
+function isPersistableAssistantMessage(msg: ChatMessage): boolean {
+  return (
+    msg.role === 'assistant' &&
+    !msg.isStreaming &&
+    !msg.error &&
+    msg.content.trim().length > 0
+  )
+}
 
 function loadStoredConversations(): Conversation[] {
   if (typeof window === 'undefined') return []
@@ -13,7 +22,12 @@ function loadStoredConversations(): Conversation[] {
     const parsed = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
     return parsed
-      .filter((c): c is Conversation => typeof c?.id === 'string' && Array.isArray(c?.messages))
+      .filter(
+        (c): c is Conversation =>
+          typeof c?.id === 'string' &&
+          Array.isArray(c?.messages) &&
+          c.messages.some(isPersistableAssistantMessage),
+      )
       .map((c) => ({
         ...c,
         messages: c.messages.map((m) => ({ ...m, isStreaming: false })),
@@ -77,7 +91,9 @@ export function groupConversations(
 
 export function useConversations() {
   const [conversations, setConversations] = useState<Conversation[]>(loadStoredConversations)
-  const [activeId, setActiveId] = useState<string | null>(() =>
+  const [draftConversation, setDraftConversation] = useState<Conversation | null>(null)
+  const draftRef = useRef<Conversation | null>(null)
+  const [activeId, setActiveIdState] = useState<string | null>(() =>
     loadStoredActiveId(loadStoredConversations()),
   )
 
@@ -91,7 +107,8 @@ export function useConversations() {
 
   useEffect(() => {
     try {
-      if (activeId) {
+      const persistedActive = activeId && conversations.some((c) => c.id === activeId)
+      if (persistedActive) {
         window.localStorage.setItem(ACTIVE_ID_STORAGE_KEY, activeId)
       } else {
         window.localStorage.removeItem(ACTIVE_ID_STORAGE_KEY)
@@ -99,12 +116,22 @@ export function useConversations() {
     } catch {
       // ignore
     }
-  }, [activeId])
+  }, [activeId, conversations])
 
-  const activeConversation = useMemo(
-    () => conversations.find((c) => c.id === activeId) ?? null,
-    [conversations, activeId],
-  )
+  const setActiveId = useCallback((id: string | null) => {
+    if (draftRef.current && draftRef.current.id !== id) {
+      draftRef.current = null
+      setDraftConversation(null)
+    }
+    setActiveIdState(id)
+  }, [])
+
+  const activeConversation = useMemo(() => {
+    const persisted = conversations.find((c) => c.id === activeId)
+    if (persisted) return persisted
+    if (draftConversation && draftConversation.id === activeId) return draftConversation
+    return null
+  }, [conversations, draftConversation, activeId])
 
   const groupedConversations = useMemo(
     () => groupConversations(conversations),
@@ -121,13 +148,16 @@ export function useConversations() {
       updatedAt: now,
       messages: [],
     }
-    setConversations((prev) => [created, ...prev])
-    setActiveId(created.id)
+    draftRef.current = created
+    setDraftConversation(created)
+    setActiveIdState(created.id)
     return created
   }, [])
 
   const startNewDraft = useCallback(() => {
-    setActiveId(null)
+    draftRef.current = null
+    setDraftConversation(null)
+    setActiveIdState(null)
   }, [])
 
   const ensureConversation = useCallback(
@@ -135,6 +165,9 @@ export function useConversations() {
       if (activeId) {
         const existing = conversations.find((c) => c.id === activeId)
         if (existing) return existing
+        if (draftRef.current && draftRef.current.id === activeId) {
+          return draftRef.current
+        }
       }
       const title = seedPrompt ? deriveConversationTitle(seedPrompt) : 'New Chat'
       return createConversation(title)
@@ -143,6 +176,27 @@ export function useConversations() {
   )
 
   const appendMessage = useCallback((conversationId: string, message: ChatMessage) => {
+    if (draftRef.current && draftRef.current.id === conversationId) {
+      const conv = draftRef.current
+      const isFirstUserMsg =
+        conv.messages.length === 0 && message.role === 'user' && conv.title === 'New Chat'
+      const updatedDraft: Conversation = {
+        ...conv,
+        title: isFirstUserMsg ? deriveConversationTitle(message.content) : conv.title,
+        updatedAt: Date.now(),
+        messages: [...conv.messages, message],
+      }
+      if (updatedDraft.messages.some(isPersistableAssistantMessage)) {
+        draftRef.current = null
+        setDraftConversation(null)
+        setConversations((prev) => [updatedDraft, ...prev])
+      } else {
+        draftRef.current = updatedDraft
+        setDraftConversation(updatedDraft)
+      }
+      return
+    }
+
     setConversations((prev) =>
       prev.map((conv) => {
         if (conv.id !== conversationId) return conv
@@ -164,6 +218,34 @@ export function useConversations() {
       messageId: string,
       updater: (msg: ChatMessage) => ChatMessage,
     ) => {
+      if (draftRef.current && draftRef.current.id === conversationId) {
+        const conv = draftRef.current
+        let touched = false
+        const nextMessages = conv.messages.map((msg) => {
+          if (msg.id !== messageId) return msg
+          touched = true
+          return updater(msg)
+        })
+        if (!touched) return
+        const updatedDraft: Conversation = {
+          ...conv,
+          updatedAt: Date.now(),
+          messages: nextMessages,
+        }
+        if (updatedDraft.messages.some(isPersistableAssistantMessage)) {
+          draftRef.current = null
+          setDraftConversation(null)
+          setConversations((prev) => [
+            updatedDraft,
+            ...prev.filter((c) => c.id !== updatedDraft.id),
+          ])
+        } else {
+          draftRef.current = updatedDraft
+          setDraftConversation(updatedDraft)
+        }
+        return
+      }
+
       setConversations((prev) =>
         prev.map((conv) => {
           if (conv.id !== conversationId) return conv
@@ -183,6 +265,20 @@ export function useConversations() {
   )
 
   const truncateFromMessage = useCallback((conversationId: string, messageId: string) => {
+    if (draftRef.current && draftRef.current.id === conversationId) {
+      const conv = draftRef.current
+      const idx = conv.messages.findIndex((m) => m.id === messageId)
+      if (idx === -1) return
+      const updatedDraft: Conversation = {
+        ...conv,
+        updatedAt: Date.now(),
+        messages: conv.messages.slice(0, idx),
+      }
+      draftRef.current = updatedDraft
+      setDraftConversation(updatedDraft)
+      return
+    }
+
     setConversations((prev) =>
       prev.map((conv) => {
         if (conv.id !== conversationId) return conv
@@ -200,6 +296,12 @@ export function useConversations() {
   const renameConversation = useCallback((conversationId: string, title: string) => {
     const trimmed = title.trim()
     if (!trimmed) return
+    if (draftRef.current && draftRef.current.id === conversationId) {
+      const updatedDraft = { ...draftRef.current, title: trimmed }
+      draftRef.current = updatedDraft
+      setDraftConversation(updatedDraft)
+      return
+    }
     setConversations((prev) =>
       prev.map((conv) =>
         conv.id === conversationId ? { ...conv, title: trimmed } : conv,
@@ -217,8 +319,14 @@ export function useConversations() {
 
   const deleteConversation = useCallback(
     (conversationId: string) => {
+      if (draftRef.current && draftRef.current.id === conversationId) {
+        draftRef.current = null
+        setDraftConversation(null)
+        setActiveIdState(conversations[0]?.id ?? null)
+        return
+      }
       setConversations((prev) => prev.filter((c) => c.id !== conversationId))
-      setActiveId((prevActive) => {
+      setActiveIdState((prevActive) => {
         if (prevActive !== conversationId) return prevActive
         const remaining = conversations.filter((c) => c.id !== conversationId)
         return remaining[0]?.id ?? null

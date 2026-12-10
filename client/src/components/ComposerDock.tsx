@@ -8,12 +8,16 @@ import {
   FileText,
   Volume2,
   VolumeX,
+  Globe,
+  Cloud,
 } from 'lucide-react'
 import { BasketSettings, TurnPhase } from '../types/chat'
 
 interface ComposerDockProps {
   turnPhase: TurnPhase
   isRecording: boolean
+  isSpeaking?: boolean
+  bridgeConnected?: boolean
   micLevel: number
   transcriptPreview: string
   settings: BasketSettings
@@ -23,6 +27,7 @@ interface ComposerDockProps {
   onSendText: (text: string) => void
   onStartVoice: () => void
   onStopVoice: () => void
+  onStopSpeaking?: () => void
   onCancelTurn: () => void
 }
 
@@ -31,6 +36,8 @@ const WAVEFORM_MULTIPLIERS = [0.45, 0.85, 1.0, 0.72, 0.5]
 export const ComposerDock: React.FC<ComposerDockProps> = ({
   turnPhase,
   isRecording,
+  isSpeaking = false,
+  bridgeConnected = false,
   micLevel,
   transcriptPreview,
   settings,
@@ -40,16 +47,23 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
   onSendText,
   onStartVoice,
   onStopVoice,
+  onStopSpeaking,
   onCancelTurn,
 }) => {
   const [input, setInput] = useState('')
+  const [hasOverflow, setHasOverflow] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
-  const isBusy =
+  const isGenerating =
     turnPhase === 'thinking' ||
     turnPhase === 'rtsi' ||
-    turnPhase === 'speaking' ||
     turnPhase === 'transcribing'
+
+  const showStopButton =
+    isGenerating ||
+    isSpeaking ||
+    turnPhase === 'speaking' ||
+    (turnPhase === 'awaiting_user' && !input.trim())
 
   useEffect(() => {
     if (prefillPrompt) {
@@ -65,7 +79,9 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
     const el = textareaRef.current
     if (!el) return
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 196)}px`
+    const nextHeight = Math.min(el.scrollHeight, 196)
+    el.style.height = `${nextHeight}px`
+    setHasOverflow(el.scrollHeight > 196)
   }, [input])
 
   const handleSend = () => {
@@ -81,7 +97,7 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      if (!isBusy && input.trim()) {
+      if (input.trim() && (!isGenerating || isSpeaking)) {
         handleSend()
       }
     }
@@ -107,7 +123,7 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
               </div>
             )}
             <span className="font-mono text-[11px] text-stone-700 dark:text-stone-200 truncate max-w-sm">
-              {transcriptPreview || 'Listening for speech (16kHz PCM16)...'}
+              {transcriptPreview || 'Listening…'}
             </span>
           </div>
         )}
@@ -121,11 +137,13 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
             onKeyDown={handleKeyDown}
             placeholder={
               turnPhase === 'awaiting_user'
-                ? 'Type your answer to Quince...'
-                : 'Message Quince or start voice...'
+                ? 'Reply to Quince…'
+                : 'Message Quince'
             }
             aria-label="Message Quince"
-            className="w-full max-h-[196px] overflow-y-auto resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed text-stone-950 dark:text-stone-50 placeholder:text-stone-400 dark:placeholder:text-stone-500 focus:outline-none"
+            className={`w-full max-h-[196px] resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed text-stone-950 dark:text-stone-50 placeholder:text-stone-400 dark:placeholder:text-stone-500 focus:outline-none ${
+              hasOverflow ? 'overflow-y-auto' : 'overflow-y-hidden'
+            }`}
           />
 
           <div className="mt-1.5 flex items-center justify-between gap-2 pt-1">
@@ -165,9 +183,13 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
 
               <button
                 type="button"
-                onClick={() =>
-                  onUpdateSettings({ synthesizeSpeech: !settings.synthesizeSpeech })
-                }
+                onClick={() => {
+                  const nextVal = !settings.synthesizeSpeech
+                  onUpdateSettings({ synthesizeSpeech: nextVal })
+                  if (!nextVal) {
+                    onStopSpeaking?.()
+                  }
+                }}
                 className={`btn-interactive focus-ring inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium border transition ${
                   settings.synthesizeSpeech
                     ? 'border-stone-900/20 dark:border-white/25 bg-stone-900/[0.06] dark:bg-white/[0.08] text-stone-900 dark:text-white'
@@ -182,6 +204,52 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
                 )}
                 <span>Voice reply</span>
               </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSettings({ rtsiEnabled: !settings.rtsiEnabled })
+                }
+                className={`btn-interactive focus-ring inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium border transition ${
+                  settings.rtsiEnabled
+                    ? 'border-quince-400/50 bg-quince-100/75 dark:bg-quince-400/15 text-quince-600 dark:text-quince-300'
+                    : 'border-black/[0.06] dark:border-white/[0.08] text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200'
+                }`}
+                title={
+                  bridgeConnected
+                    ? 'RTSI Chrome control (extension connected)'
+                    : 'RTSI Chrome control (extension not connected)'
+                }
+                aria-pressed={settings.rtsiEnabled}
+              >
+                <Globe className="h-3 w-3" />
+                <span>RTSI</span>
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    bridgeConnected
+                      ? 'bg-quince-leaf'
+                      : 'bg-stone-400 dark:bg-stone-500'
+                  }`}
+                  aria-label={bridgeConnected ? 'Extension connected' : 'Extension disconnected'}
+                />
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSettings({ cloud: !settings.cloud })
+                }
+                className={`btn-interactive focus-ring inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium border transition ${
+                  settings.cloud
+                    ? 'border-quince-400/50 bg-quince-100/75 dark:bg-quince-400/15 text-quince-600 dark:text-quince-300'
+                    : 'border-black/[0.06] dark:border-white/[0.08] text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200'
+                }`}
+                title="Use Gemini API for all text generation"
+                aria-pressed={Boolean(settings.cloud)}
+              >
+                <Cloud className="h-3 w-3" />
+                <span>Cloud</span>
+              </button>
             </div>
 
             {/* Mic + Send/Stop Morph */}
@@ -189,7 +257,7 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
               <button
                 type="button"
                 onClick={isRecording ? onStopVoice : onStartVoice}
-                disabled={isBusy && !isRecording}
+                disabled={isGenerating && !isSpeaking && !isRecording}
                 className={`btn-interactive focus-ring inline-flex items-center justify-center h-8 w-8 rounded-full border transition ${
                   isRecording
                     ? 'bg-rose-500 border-rose-500 text-white shadow-soft'
@@ -205,13 +273,13 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
                 )}
               </button>
 
-              {isBusy ? (
+              {showStopButton ? (
                 <button
                   type="button"
                   onClick={onCancelTurn}
                   className="btn-interactive focus-ring inline-flex items-center justify-center h-8 w-8 rounded-full bg-stone-950 text-white dark:bg-white dark:text-stone-950 hover:opacity-90"
-                  title="Stop generation (Esc)"
-                  aria-label="Stop generation"
+                  title="Stop (Esc)"
+                  aria-label="Stop"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
                 </button>
@@ -229,11 +297,6 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
               )}
             </div>
           </div>
-        </div>
-
-        <div className="mt-1.5 flex items-center justify-between px-3 text-[10px] font-mono text-stone-400 dark:text-stone-500">
-          <span>Enter to send · Shift+Enter for newline · Esc to stop</span>
-          <span className="hidden sm:inline">Ctrl+K search · Ctrl+Shift+O new</span>
         </div>
       </div>
     </div>

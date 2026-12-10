@@ -143,7 +143,7 @@ class RtsiMachine:
         # Check extension connected.
         if not self._bridge.is_connected:
             return build_message(
-                message="The browser extension is not connected, so I can't control the browser.",
+                message="Chrome extension not connected",
                 success=False,
                 error="extension_not_connected",
                 terminate=True,
@@ -275,6 +275,11 @@ class RtsiMachine:
         # Transition to JUDGE.
         session.state = State.JUDGE
         judge_children = self._build_children_for_state(session)
+        judge_msg = (
+            "Input text changed but form not submitted yet. Choose continue to press Enter or click the Submit button."
+            if session.unsubmitted_search
+            else "Comparison recorded. Now judge: continue, terminate, or ask the user."
+        )
 
         sc_text = self._render_sc(sc, action_desc)
         result = {
@@ -285,7 +290,7 @@ class RtsiMachine:
         }
         extra = {"rtsi": self._rtsi_meta(session)}
         return build_message(
-            message="Comparison recorded. Now judge: continue, terminate, or ask the user.",
+            message=judge_msg,
             result=result,
             children=judge_children,
             was_category_call=True,
@@ -512,7 +517,11 @@ class RtsiMachine:
 
         session.tab_id = new_tab_id
         session.state = State.DECIDE
-        session.exits_open = False
+        session.exits_open = session.tab_id is not None
+        session.consecutive_read_count = 0
+        session.stall_level = 0
+        if isinstance(tab_result.get("url"), str):
+            session.record_url_checkpoint(tab_result["url"])
 
         # Deliver fresh observation.
         obs = await self._get_observation(session) if session.tab_id else None
@@ -525,6 +534,7 @@ class RtsiMachine:
             result["note"] = "No tab is controlled now. Open a tab or terminate."
 
         extra: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "replaces": "observation"}
+        self._attach_pending_screenshot(session, extra)
         if speak:
             extra["speak"] = speak
 
@@ -539,9 +549,39 @@ class RtsiMachine:
     async def _do_read(
         self, session: RtsiSession, tool_id: str, arguments: dict[str, Any]
     ) -> dict[str, Any]:
-        """READ tool: snapshot, find, read-text."""
+        """READ tool: snapshot, find, read-text, take-screenshot."""
         if session.tab_id is None:
             return self._no_tab_error(session)
+
+        session.consecutive_read_count += 1
+        session.state = State.DECIDE
+        session.exits_open = True
+
+        if session.consecutive_read_count >= 3:
+            session.stall_level = max(session.stall_level, 1)
+            session.recovery_directive = (
+                "Multiple consecutive READ steps without acting. Act on an element, "
+                "scroll, press Escape, navigate back, or ask the user with cross-question."
+            )
+
+        if tool_id == "root--browser--take-screenshot":
+            shot = await self._capture_screenshot(session)
+            if not shot:
+                return build_message(
+                    message="Screenshot capture unavailable on this tab.",
+                    result={"ok": False, "error": "screenshot_unavailable", "recoverable": True},
+                    children=self._build_children_for_state(session),
+                    was_category_call=True, terminate=False, success=False,
+                    extra={"rtsi": self._rtsi_meta(session), "recoverable": True},
+                )
+            extra_shot: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "rtsi_screenshot": shot}
+            return build_message(
+                message="Screenshot captured. Inspect the visual view and choose your next action.",
+                result={"ok": True, "captured": True, "url": shot.get("url", ""), "title": shot.get("title", "")},
+                children=self._build_children_for_state(session),
+                was_category_call=True, terminate=False, success=True,
+                extra=extra_shot,
+            )
 
         method_map = {
             "root--browser--refresh-page": "page.snapshot",
@@ -561,9 +601,6 @@ class RtsiMachine:
             session.exits_open = True
             return self._bridge_error(session, exc)
 
-        session.state = State.DECIDE
-        session.exits_open = True
-
         result: dict[str, Any] = {**read_result}
 
         # refresh-page delivers a new observation.
@@ -580,6 +617,10 @@ class RtsiMachine:
             result["observation"] = text
             result["observation_id"] = session.observation_id
             extra: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "replaces": "observation"}
+            if len(session.ref_desc) == 0 and session.stall_level >= 1:
+                shot = await self._capture_screenshot(session)
+                if shot:
+                    extra["rtsi_screenshot"] = shot
         else:
             if tool_id == "root--browser--find-in-page" and isinstance(read_result.get("counts"), dict):
                 c = read_result["counts"]
@@ -589,6 +630,7 @@ class RtsiMachine:
                     f"{c.get('below_viewport', 0)} below viewport"
                 )
             extra = {"rtsi": self._rtsi_meta(session)}
+            self._attach_pending_screenshot(session, extra)
 
         return build_message(
             message="Read complete.",
@@ -768,28 +810,54 @@ class RtsiMachine:
             session.observation_generation = new_gen
 
         new_fp = self._compute_fingerprint(session, sc=sc)
+        session.consecutive_read_count = 0
+        after_url = (sc.get("after") or {}).get("url")
+        if after_url:
+            session.record_url_checkpoint(str(after_url))
         session.record_rolling_action(tool_id, target_ref, causal_outcome, pre_fp)
 
-        # Stall / repeat guard.
+        # Stall / oscillation / progressive escalation guard.
         sig = self._action_signature(tool_id, arguments, pre_fp, session.observation_generation or 0)
-        if causal_outcome == "NO_EFFECT" or sc.get("no_visible_change"):
-            count = session.repeat_counter.get(sig, 0) + 1
-            session.repeat_counter[sig] = count
-            session.blocked_dead_actions.add((tool_id, target_ref, pre_fp))
-            session.blocked_dead_actions.add((tool_id, target_ref, new_fp))
-            if count >= 5:
-                await self._end_session(session, "repeat_limit")
-                return self._repeat_limit_response()
-            if session.consecutive_no_effect_count() >= 2:
+        no_effect_streak = session.consecutive_no_effect_count()
+        oscillating = session.is_oscillating()
+        is_stalled_step = causal_outcome == "NO_EFFECT" or sc.get("no_visible_change") or oscillating
+
+        if is_stalled_step:
+            if causal_outcome == "NO_EFFECT" or sc.get("no_visible_change"):
+                count = session.repeat_counter.get(sig, 0) + 1
+                session.repeat_counter[sig] = count
+                session.blocked_dead_actions.add((tool_id, target_ref, pre_fp))
+                session.blocked_dead_actions.add((tool_id, target_ref, new_fp))
+                if count >= 5 or no_effect_streak >= 5:
+                    await self._end_session(session, "repeat_limit")
+                    return self._repeat_limit_response()
+
+            if no_effect_streak >= 3 or (oscillating and no_effect_streak >= 1):
+                session.stall_level = 2
+                prev_checkpoint = session.url_checkpoints[-2] if len(session.url_checkpoints) >= 2 else ""
+                back_hint = f" or navigate(action='back') toward {prev_checkpoint}" if prev_checkpoint else ""
+                directive = (
+                    "Repeated stalled actions / oscillation detected. Escalated to full-page view & screenshot: "
+                    f"use find-in-page, scroll, press Escape to close modals{back_hint}, or ask the user via cross-question."
+                )
+                session.recovery_directive = directive
+                sc["loop_warning"] = directive
+                sc["recovery_directive"] = directive
+                if session.pending_screenshot is None:
+                    session.pending_screenshot = await self._capture_screenshot(session)
+            elif no_effect_streak >= 2 or oscillating:
+                session.stall_level = max(session.stall_level, 1)
                 directive = (
                     "2 consecutive actions had NO_EFFECT. Stop repeating dead interactions — "
-                    "try scrolling, pressing Escape to dismiss overlays, or choosing another element."
+                    "next observation uses full-page DOM; try find-in-page, scroll, press Escape, or choosing another element."
                 )
                 session.recovery_directive = directive
                 sc["loop_warning"] = directive
                 sc["recovery_directive"] = directive
         else:
+            session.stall_level = 0
             session.recovery_directive = ""
+            session.pending_screenshot = None
             if new_fp != pre_fp:
                 session.blocked_dead_actions.clear()
 
@@ -824,12 +892,14 @@ class RtsiMachine:
                 "observation": obs,
                 "observation_id": session.observation_id,
             }
+            extra_adaptive: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "replaces": "observation"}
+            self._attach_pending_screenshot(session, extra_adaptive)
             return build_message(
                 message="Action done.",
                 result=result,
                 children=self._build_children_for_state(session),
                 was_category_call=True, terminate=False, success=True,
-                extra={"rtsi": self._rtsi_meta(session), "replaces": "observation"},
+                extra=extra_adaptive,
             )
 
         if sc.get("navigated"):
@@ -854,20 +924,22 @@ class RtsiMachine:
         )
 
     async def _do_continue(self, session: RtsiSession) -> dict[str, Any]:
-        """JUDGE → continue → DECIDE with fresh observation."""
+        """JUDGE → continue → DECIDE with fresh observation (auto-escalated on stalls)."""
         session.state = State.DECIDE
-        session.exits_open = False
+        session.exits_open = session.stall_level >= 1
         obs = await self._get_observation(session)
         result = {
             "observation": obs,
             "observation_id": session.observation_id,
         }
+        extra: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "replaces": "observation"}
+        self._attach_pending_screenshot(session, extra)
         return build_message(
             message="Continuing. Here is the current page.",
             result=result,
             children=self._build_children_for_state(session),
             was_category_call=True, terminate=False, success=True,
-            extra={"rtsi": self._rtsi_meta(session), "replaces": "observation"},
+            extra=extra,
         )
 
     async def _do_termination(
@@ -1060,16 +1132,45 @@ class RtsiMachine:
     # Observation delivery
     # ------------------------------------------------------------------
 
+    async def _capture_screenshot(self, session: RtsiSession) -> dict[str, Any] | None:
+        if session.tab_id is None:
+            return None
+        try:
+            res = await self._bridge.call("page.screenshot", {"tab_id": session.tab_id}, timeout=8.0)
+            if isinstance(res, dict) and res.get("data_base64"):
+                return {
+                    "mime_type": str(res.get("mime_type") or "image/jpeg"),
+                    "data_base64": str(res["data_base64"]),
+                    "url": str(res.get("url") or ""),
+                    "title": str(res.get("title") or ""),
+                }
+        except Exception as exc:
+            logger.debug("Screenshot capture skipped: %s", exc)
+        return None
+
+    @staticmethod
+    def _attach_pending_screenshot(session: RtsiSession, extra: dict[str, Any]) -> None:
+        if session.pending_screenshot is not None:
+            extra["rtsi_screenshot"] = session.pending_screenshot
+            session.pending_screenshot = None
+
     async def _get_observation(self, session: RtsiSession) -> str | None:
         if session.tab_id is None:
             return None
+        use_full = session.stall_level >= 1
+        scope = "full" if use_full else "viewport"
+        max_chars = (
+            min(12000, self._settings.snapshot_max_chars * 2)
+            if use_full
+            else self._settings.snapshot_max_chars
+        )
         try:
             snap = await self._bridge.call(
                 "page.snapshot",
                 {
                     "tab_id": session.tab_id,
-                    "scope": "viewport",
-                    "max_chars": self._settings.snapshot_max_chars,
+                    "scope": scope,
+                    "max_chars": max_chars,
                 },
                 timeout=8.0,
             )
@@ -1082,6 +1183,13 @@ class RtsiMachine:
             session.observation_generation = snap.get("generation")
             session.observation_id += 1
             session.current_state_fingerprint = self._compute_fingerprint(session, snap=snap)
+            url = (snap.get("page") or {}).get("url")
+            if url:
+                session.record_url_checkpoint(str(url))
+            if session.stall_level >= 2:
+                shot = await self._capture_screenshot(session)
+                if shot:
+                    session.pending_screenshot = shot
             return text
         except Exception as exc:
             logger.warning("Snapshot failed: %s", exc)

@@ -1,12 +1,36 @@
+function updateLiveBadge(status: any, pill: HTMLElement, label: HTMLElement) {
+  if (status?.connected) {
+    label.textContent = 'Connected';
+    pill.className = 'status-pill connected';
+  } else if (status?.lastError && String(status.lastError).toLowerCase().includes('token')) {
+    label.textContent = 'Token mismatch';
+    pill.className = 'status-pill disconnected';
+  } else {
+    label.textContent = 'Disconnected';
+    pill.className = 'status-pill disconnected';
+  }
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   const form = document.getElementById('settings-form') as HTMLFormElement;
   const portInput = document.getElementById('bridge-port') as HTMLInputElement;
   const tokenInput = document.getElementById('bridge-token') as HTMLInputElement;
+  const toggleTokenBtn = document.getElementById('toggle-token-btn') as HTMLButtonElement;
   const riskGateInput = document.getElementById('risk-gate') as HTMLInputElement;
   const blockedHostsInput = document.getElementById('blocked-hosts') as HTMLTextAreaElement;
   const sensitiveHostsInput = document.getElementById('sensitive-hosts') as HTMLTextAreaElement;
   const testBtn = document.getElementById('test-btn') as HTMLButtonElement;
   const statusMsg = document.getElementById('status-msg') as HTMLDivElement;
+  const livePill = document.getElementById('live-pill') as HTMLDivElement;
+  const liveLabel = document.getElementById('live-label') as HTMLSpanElement;
+
+  const refreshLiveStatus = () => {
+    chrome.runtime.sendMessage({ type: 'get_status' }, (res) => {
+      if (chrome.runtime.lastError) updateLiveBadge(null, livePill, liveLabel);
+      else updateLiveBadge(res, livePill, liveLabel);
+    });
+  };
+  refreshLiveStatus();
 
   const current = await chrome.storage.local.get({
     bridgePort: 7100,
@@ -21,6 +45,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   riskGateInput.checked = current.riskGateEnabled;
   blockedHostsInput.value = (current.blockedHosts || []).join('\n');
   sensitiveHostsInput.value = (current.sensitiveHosts || []).join('\n');
+
+  toggleTokenBtn.onclick = () => {
+    const hidden = tokenInput.type === 'password';
+    tokenInput.type = hidden ? 'text' : 'password';
+    toggleTokenBtn.setAttribute('aria-label', hidden ? 'Hide token' : 'Show token');
+  };
 
   form.onsubmit = async (e) => {
     e.preventDefault();
@@ -44,8 +74,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       sensitiveHosts: sensitive,
     });
 
+    chrome.runtime.sendMessage({ type: 'reconnect_bridge' }, () => {
+      setTimeout(refreshLiveStatus, 600);
+    });
+
     statusMsg.className = 'status-msg success';
-    statusMsg.textContent = 'Settings saved successfully!';
+    statusMsg.textContent = 'Saved';
     setTimeout(() => {
       statusMsg.textContent = '';
     }, 3000);
@@ -53,11 +87,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   testBtn.onclick = () => {
     statusMsg.className = 'status-msg';
-    statusMsg.textContent = 'Testing connection to bridge...';
+    statusMsg.textContent = 'Testing…';
 
     const port = parseInt(portInput.value, 10) || 7100;
     const token = tokenInput.value.trim();
-    const hosts = ['127.0.0.1', '127.0.0.5'];
+    const hosts = ['127.0.0.5', '127.0.0.1'];
     let hostIdx = 0;
 
     const tryHost = () => {
@@ -73,7 +107,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           return;
         }
         statusMsg.className = 'status-msg error';
-        statusMsg.textContent = 'Connection timed out. Is Quince MCP running?';
+        statusMsg.textContent = 'Timed out — Quince MCP unreachable';
       }, 2500);
 
       let handshakeCompleted = false;
@@ -85,10 +119,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             type: 'hello',
             client: 'quince-extension',
             version: '0.1.0',
-            token: token,
+            token,
             browser: 'Chrome',
             capabilities: ['snapshot', 'actions'],
-          })
+          }),
         );
       };
 
@@ -99,16 +133,17 @@ document.addEventListener('DOMContentLoaded', async () => {
           if (msg.type === 'hello_ack') {
             handshakeCompleted = true;
             statusMsg.className = 'status-msg success';
-            statusMsg.textContent = `Connection successful on ${url}! Quince bridge acknowledged handshake.`;
+            statusMsg.textContent = `Connected on ${url}`;
+            setTimeout(refreshLiveStatus, 300);
           } else if (msg.type === 'error' || msg.error) {
             handshakeCompleted = true;
             statusMsg.className = 'status-msg error';
-            statusMsg.textContent = `Bridge rejected: ${msg.error?.message || 'Authentication error'}`;
+            statusMsg.textContent = `Rejected: ${msg.error?.message || 'Auth error'}`;
           }
         } catch {
           handshakeCompleted = true;
           statusMsg.className = 'status-msg success';
-          statusMsg.textContent = 'Connected, but received unexpected response.';
+          statusMsg.textContent = 'Connected';
         }
         ws.close();
       };
@@ -123,17 +158,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         statusMsg.className = 'status-msg error';
         if (event.code === 4401) {
-          statusMsg.textContent = `Unauthorized (4401): ${event.reason || 'Token mismatch'}. Check quince_mcp/bridge/.bridge_token`;
+          statusMsg.textContent = 'Token mismatch (4401)';
         } else if (event.code === 4426) {
-          statusMsg.textContent = `Version upgrade required (4426): ${event.reason}`;
+          statusMsg.textContent = `Version error (${event.code})`;
         } else {
-          statusMsg.textContent = `Could not connect to ${url} (code ${event.code}: ${event.reason || 'Server not reachable'}).`;
+          statusMsg.textContent = 'Bridge not reachable';
         }
       };
 
-      ws.onerror = () => {
-        // onclose will handle fallback or error reporting
-      };
+      ws.onerror = () => {};
     };
 
     tryHost();

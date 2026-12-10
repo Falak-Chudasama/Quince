@@ -4,6 +4,8 @@ import { createId } from '../lib/utils'
 export interface IncomingBasketEvent {
   application?: string
   type: string
+  code?: string
+  message?: string
   data?: unknown
 }
 
@@ -52,6 +54,12 @@ export type TurnAction =
     }
   | {
       type: 'local_cancel'
+    }
+  | {
+      type: 'ws_disconnected'
+    }
+  | {
+      type: 'turn_reset'
     }
 
 function completeRunningSteps(steps: RtsiStep[]): RtsiStep[] {
@@ -103,12 +111,22 @@ export function turnRuntimeReducer(
       }
 
     case 'local_cancel':
+    case 'ws_disconnected':
+    case 'turn_reset':
       return {
         ...state,
         phase: 'idle',
         rtsiActive: false,
+        transcriptPreview: '',
         awaitUser: null,
-        rtsiSteps: completeRunningSteps(state.rtsiSteps),
+        rtsiSteps:
+          action.type === 'ws_disconnected'
+            ? state.rtsiSteps.map((s) =>
+                s.status === 'running' || s.status === 'waiting'
+                  ? { ...s, status: 'error' }
+                  : s,
+              )
+            : completeRunningSteps(state.rtsiSteps),
       }
 
     case 'ws_event': {
@@ -193,6 +211,39 @@ export function turnRuntimeReducer(
           }
         }
 
+        case 'rtsi.status': {
+          const status =
+            typeof payload?.status === 'string'
+              ? payload.status.trim()
+              : typeof data === 'string'
+                ? data.trim()
+                : ''
+          if (!status) return state
+          const updatedSteps = [...state.rtsiSteps]
+          const lastIdx = updatedSteps.length - 1
+          if (lastIdx >= 0 && updatedSteps[lastIdx].status === 'running') {
+            updatedSteps[lastIdx] = {
+              ...updatedSteps[lastIdx],
+              detail: status,
+            }
+          } else {
+            updatedSteps.push({
+              id: createId('step'),
+              timestamp: Date.now(),
+              kind: 'tool',
+              label: 'RTSI',
+              detail: status,
+              status: 'running',
+            })
+          }
+          return {
+            ...state,
+            phase: 'rtsi',
+            rtsiActive: true,
+            rtsiSteps: updatedSteps,
+          }
+        }
+
         case 'rtsi.ended':
           return {
             ...state,
@@ -264,7 +315,11 @@ export function turnRuntimeReducer(
           const delta = typeof data === 'string' ? data : ''
           return {
             ...state,
-            phase: state.rtsiActive ? 'rtsi' : 'thinking',
+            phase: state.rtsiActive
+              ? 'rtsi'
+              : state.phase === 'speaking'
+                ? 'speaking'
+                : 'thinking',
             assistantBuffer: `${state.assistantBuffer}${delta}`,
           }
         }
@@ -317,13 +372,20 @@ export function turnRuntimeReducer(
           }
 
         case 'error': {
-          const code = typeof payload?.code === 'string' ? payload.code : 'ws_error'
+          const code =
+            typeof payload?.code === 'string'
+              ? payload.code
+              : typeof action.event.code === 'string'
+                ? action.event.code
+                : 'ws_error'
           const message =
             typeof payload?.message === 'string'
               ? payload.message
-              : typeof data === 'string'
-                ? data
-                : 'An unexpected error occurred.'
+              : typeof action.event.message === 'string'
+                ? action.event.message
+                : typeof data === 'string'
+                  ? data
+                  : 'Something went wrong'
           return {
             ...state,
             phase: 'idle',

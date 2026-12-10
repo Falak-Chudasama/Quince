@@ -115,17 +115,24 @@ export async function openTab(url: string, active: boolean = true): Promise<{ ta
 
   // Wait for tab to load status === 'complete'
   await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(listener);
+      clearTimeout(timer);
+      resolve();
+    };
     const listener = (tid: number, changeInfo: chrome.tabs.TabChangeInfo) => {
       if (tid === tabId && changeInfo.status === 'complete') {
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
+        finish();
       }
     };
+    const timer = setTimeout(finish, 10_000);
     chrome.tabs.onUpdated.addListener(listener);
-    setTimeout(() => {
-      chrome.tabs.onUpdated.removeListener(listener);
-      resolve();
-    }, 10_000);
+    chrome.tabs.get(tabId).then((t) => {
+      if (t.status === 'complete') finish();
+    }).catch(() => {});
   });
 
   const updatedTab = await chrome.tabs.get(tabId);

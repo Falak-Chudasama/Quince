@@ -70,6 +70,19 @@ export class PcmStreamPlayer {
   private nextStartTime = 0
   private activeSources = new Set<AudioBufferSourceNode>()
   private muted = false
+  private onPlaybackChange?: (playing: boolean) => void
+
+  constructor(onPlaybackChange?: (playing: boolean) => void) {
+    this.onPlaybackChange = onPlaybackChange
+  }
+
+  public setOnPlaybackChange(cb?: (playing: boolean) => void): void {
+    this.onPlaybackChange = cb
+  }
+
+  public isPlaying(): boolean {
+    return this.activeSources.size > 0
+  }
 
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null
@@ -111,14 +124,23 @@ export class PcmStreamPlayer {
     source.start(this.nextStartTime)
     this.nextStartTime += audioBuffer.duration
 
+    const wasEmpty = this.activeSources.size === 0
     this.activeSources.add(source)
+    if (wasEmpty) {
+      this.onPlaybackChange?.(true)
+    }
     source.onended = () => {
       this.activeSources.delete(source)
+      if (this.activeSources.size === 0) {
+        this.onPlaybackChange?.(false)
+      }
     }
   }
 
   public stopAll(): void {
+    const hadSources = this.activeSources.size > 0
     for (const source of this.activeSources) {
+      source.onended = null
       try {
         source.stop()
       } catch {
@@ -128,6 +150,9 @@ export class PcmStreamPlayer {
     }
     this.activeSources.clear()
     this.nextStartTime = 0
+    if (hadSources) {
+      this.onPlaybackChange?.(false)
+    }
   }
 
   public dispose(): void {

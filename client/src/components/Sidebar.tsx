@@ -6,14 +6,12 @@ import {
   PinOff,
   Pencil,
   Trash2,
-  Settings,
   X,
   Check,
 } from 'lucide-react'
 import {
   Conversation,
   ConversationGroup,
-  TelemetrySnapshot,
 } from '../types/chat'
 import { QuinceLogo } from './QuinceLogo'
 
@@ -21,12 +19,10 @@ interface SidebarProps {
   open: boolean
   groups: ConversationGroup[]
   activeId: string | null
-  telemetry: TelemetrySnapshot
   onCloseMobile: () => void
   onSelectConversation: (id: string) => void
   onNewChat: () => void
   onOpenSearch: () => void
-  onOpenSettings: () => void
   onTogglePin: (id: string) => void
   onRename: (id: string, title: string) => void
   onDelete: (id: string) => void
@@ -36,12 +32,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   open,
   groups,
   activeId,
-  telemetry,
   onCloseMobile,
   onSelectConversation,
   onNewChat,
   onOpenSearch,
-  onOpenSettings,
   onTogglePin,
   onRename,
   onDelete,
@@ -87,25 +81,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           onClick={onNewChat}
-          className="btn-interactive focus-ring w-full flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-semibold bg-stone-950 text-white dark:bg-stone-100 dark:text-stone-950 hover:opacity-90 shadow-2xs"
+          title="New chat (Ctrl+Shift+O)"
+          className="btn-interactive focus-ring w-full flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold bg-stone-950 text-white dark:bg-stone-100 dark:text-stone-950 hover:opacity-90 shadow-2xs"
         >
-          <span className="inline-flex items-center gap-2">
-            <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
-            <span>New chat</span>
-          </span>
-          <kbd className="font-mono text-[10px] opacity-65">Ctrl+⇧+O</kbd>
+          <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
+          <span>New chat</span>
         </button>
 
         <button
           type="button"
           onClick={onOpenSearch}
-          className="btn-interactive focus-ring w-full flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs text-stone-600 dark:text-stone-300 surface-card hover:border-black/[0.12] dark:hover:border-white/[0.15]"
+          title="Search chats (Ctrl+K)"
+          className="btn-interactive focus-ring w-full flex items-center gap-2 rounded-xl px-3 py-2 text-xs text-stone-600 dark:text-stone-300 surface-card hover:border-black/[0.12] dark:hover:border-white/[0.15]"
         >
-          <span className="inline-flex items-center gap-2">
-            <Search className="h-3.5 w-3.5 text-stone-400" />
-            <span>Search chats</span>
-          </span>
-          <kbd className="font-mono text-[10px] text-stone-400">Ctrl+K</kbd>
+          <Search className="h-3.5 w-3.5 text-stone-400" />
+          <span>Search chats</span>
         </button>
       </div>
 
@@ -113,14 +103,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="flex-1 overflow-y-auto px-2.5 py-2 space-y-4">
         {groups.length === 0 ? (
           <div className="px-2 py-10 text-center text-xs text-stone-400 dark:text-stone-500">
-            No conversations yet. Start a chat or press the mic to talk.
+            No chats yet
           </div>
         ) : (
-          groups.map((group) => (
+          groups.map((group) => {
+            const showGroupLabel = !(groups.length === 1 && group.label === 'Older')
+            return (
             <div key={group.label}>
-              <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-stone-400 dark:text-stone-500">
-                {group.label}
-              </div>
+              {showGroupLabel && (
+                <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-stone-400 dark:text-stone-500">
+                  {group.label}
+                </div>
+              )}
               <div className="space-y-0.5">
                 {group.items.map((conv) => {
                   const isActive = conv.id === activeId
@@ -219,29 +213,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 })}
               </div>
             </div>
-          ))
+            )
+          })
         )}
-      </div>
-
-      {/* Bottom Runtime Status & Settings Footer */}
-      <div className="p-2.5 border-t border-black/[0.06] dark:border-white/[0.07] shrink-0">
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          className="btn-interactive focus-ring w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs text-stone-600 dark:text-stone-300 hover:bg-black/[0.04] dark:hover:bg-white/[0.05] transition"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className={`h-2 w-2 rounded-full shrink-0 ${
-                telemetry.basketReachable ? 'bg-quince-leaf' : 'bg-stone-400'
-              }`}
-            />
-            <span className="truncate font-mono text-[11px]">
-              {telemetry.activeModel || 'Basket Local LLM'}
-            </span>
-          </div>
-          <Settings className="h-3.5 w-3.5 shrink-0 text-stone-400" />
-        </button>
       </div>
     </div>
   )
