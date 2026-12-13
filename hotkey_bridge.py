@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import queue
 import sys
@@ -136,7 +137,8 @@ class UniversalHotkeyBridge:
         try:
             while not self._stop_event.is_set():
                 time.sleep(0.5)
-                if time.monotonic() - last_probe >= 10.0:
+                probe_interval = 10.0 if self._ptt_ready else 3.0
+                if time.monotonic() - last_probe >= probe_interval:
                     last_probe = time.monotonic()
                     self._ptt_ready = _probe_ptt_supported(self.base_url)
         except KeyboardInterrupt:
@@ -149,8 +151,21 @@ class UniversalHotkeyBridge:
 
 
 def main() -> None:
-    os.chdir(Path(__file__).resolve().parent)
+    root_dir = Path(__file__).resolve().parent
+    os.chdir(root_dir)
+    logs_dir = root_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     configure_logging(os.getenv("LOG_LEVEL", "INFO"))
+    try:
+        fh = logging.FileHandler(logs_dir / "hotkey_bridge.log", encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        logging.getLogger().addHandler(fh)
+    except Exception:
+        pass
 
     mutex = _acquire_single_instance_mutex()
     if mutex is None:

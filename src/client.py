@@ -81,6 +81,7 @@ class QuinceClient:
         # instead of clearing the new turn's state out from under it.
         self._turn_token = 0
         self._pending_cancel_token: int | None = None
+        self._ptt_lock: asyncio.Lock | None = None
 
         self._llm_text_parts: list[str] = []
 
@@ -140,7 +141,12 @@ class QuinceClient:
     # TURN LIFECYCLE
     # ================================================================
 
-    async def _start_recording(self) -> None:
+    def _ensure_ptt_lock(self) -> asyncio.Lock:
+        if self._ptt_lock is None:
+            self._ptt_lock = asyncio.Lock()
+        return self._ptt_lock
+
+    async def _start_recording_locked(self) -> None:
         if self._recording.is_set() or self._pipeline_busy.is_set():
             logger.info("Ignoring start: already recording or previous turn still active.")
             return
@@ -180,8 +186,6 @@ class QuinceClient:
             return
 
         if turn_token != self._turn_token:
-            # Superseded by a newer interrupt-and-record press while
-            # this send was in flight; let the newer turn own the state.
             return
 
         self._pipeline_busy.set()
@@ -189,57 +193,58 @@ class QuinceClient:
         self.status.set(turn="recording")
         logger.info("Recording — release %s to stop.", self._settings.input.push_to_talk_hotkey)
 
+    async def _start_recording(self) -> None:
+        async with self._ensure_ptt_lock():
+            await self._start_recording_locked()
+
     async def _stop_recording(self) -> None:
-        if not self._recording.is_set():
-            return
+        async with self._ensure_ptt_lock():
+            if not self._recording.is_set():
+                return
 
-        self._recording.clear()
-        self._awaiting_user.clear()
-        self._awaiting_user_info = None
-        self.microphone.disable()
+            self._recording.clear()
+            self._awaiting_user.clear()
+            self._awaiting_user_info = None
+            self.microphone.disable()
 
-        try:
-            await self.connection.send(json.dumps(build_stop_message()))
-            self.status.set(turn="thinking")
-            logger.info("Recording stopped — Basket is processing the turn.")
-        except ConnectionLostError:
-            logger.warning("Lost connection to Basket while stopping a turn.")
-            self._pipeline_busy.clear()
-            self.status.set(turn="idle")
+            try:
+                await self.connection.send(json.dumps(build_stop_message()))
+                self.status.set(turn="thinking")
+                logger.info("Recording stopped — Basket is processing the turn.")
+            except ConnectionLostError:
+                logger.warning("Lost connection to Basket while stopping a turn.")
+                self._pipeline_busy.clear()
+                self.status.set(turn="idle")
 
     async def _interrupt_and_start_recording(self) -> None:
-        if self._pipeline_busy.is_set():
-            if self._awaiting_user.is_set():
-                # User is responding to rtsi.await_user: stop local TTS playback if active
-                # and start recording a voice reply (start/stop) WITHOUT cancelling the turn.
-                logger.info("Starting voice reply for rtsi.await_user (no cancel sent).")
-                if self._playback_active.is_set():
+        async with self._ensure_ptt_lock():
+            if self._pipeline_busy.is_set():
+                if self._awaiting_user.is_set():
+                    logger.info("Starting voice reply for rtsi.await_user (no cancel sent).")
+                    if self._playback_active.is_set():
+                        self._playback_interrupted.set()
+                        self.player.interrupt()
+                        self._playback_active.clear()
+                    self._recording.clear()
+                    self._pipeline_busy.clear()
+                    self.microphone.disable()
+                else:
+                    logger.info("Interrupting current Quince turn to start a new one.")
                     self._playback_interrupted.set()
                     self.player.interrupt()
+                    self._pending_cancel_token = self._turn_token
+
+                    try:
+                        await self.connection.send(json.dumps(build_cancel_message()))
+                    except ConnectionLostError:
+                        logger.debug("Could not send cancel (already disconnected).")
+
+                    self._recording.clear()
+                    self._pipeline_busy.clear()
                     self._playback_active.clear()
-                self._recording.clear()
-                self._pipeline_busy.clear()
-                self.microphone.disable()
-            else:
-                logger.info("Interrupting current Quince turn to start a new one.")
-                self._playback_interrupted.set()
-                self.player.interrupt()
-                self._pending_cancel_token = self._turn_token
+                    self.microphone.disable()
 
-                try:
-                    await self.connection.send(json.dumps(build_cancel_message()))
-                except ConnectionLostError:
-                    logger.debug("Could not send cancel (already disconnected).")
-
-                # Mirror _on_turn_finished's cleanup immediately instead of
-                # waiting for the server's "cancelled" event, so the guard
-                # at the top of _start_recording doesn't block the new turn.
-                self._recording.clear()
-                self._pipeline_busy.clear()
-                self._playback_active.clear()
-                self.microphone.disable()
-
-        await self._start_recording()
+            await self._start_recording_locked()
 
     def _on_turn_finished(self) -> None:
         self._recording.clear()

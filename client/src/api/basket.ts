@@ -1,5 +1,5 @@
 import { BASKET_API_URL, QUINCE_API_URL } from './config'
-import { GoogleWorkspaceStatus, TelemetrySnapshot } from '../types/chat'
+import { Conversation, GoogleWorkspaceStatus, TelemetrySnapshot } from '../types/chat'
 
 async function fetchWithTimeout(
   url: string,
@@ -272,6 +272,92 @@ export async function disconnectGoogleWorkspace(): Promise<GoogleWorkspaceStatus
     )
     if (!res.ok) return null
     return (await res.json()) as GoogleWorkspaceStatus
+  } catch {
+    return null
+  }
+}
+
+export interface QuinceSharedState {
+  cloud: boolean
+  active_chat_id: string | null
+  updated_at?: number
+  conversations: Conversation[]
+}
+
+export async function fetchQuinceSharedState(): Promise<QuinceSharedState | null> {
+  try {
+    const res = await fetchWithTimeout(`${BASKET_API_URL}/quince/state`, {}, 4000)
+    if (!res.ok) return null
+    return (await res.json()) as QuinceSharedState
+  } catch {
+    return null
+  }
+}
+
+export async function updateQuinceSharedState(patch: {
+  cloud?: boolean
+  active_chat_id?: string | null
+}): Promise<{ cloud: boolean; active_chat_id: string | null } | null> {
+  try {
+    const res = await fetchWithTimeout(
+      `${BASKET_API_URL}/quince/state`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      4000,
+    )
+    if (!res.ok) return null
+    return (await res.json()) as { cloud: boolean; active_chat_id: string | null }
+  } catch {
+    return null
+  }
+}
+
+export async function upsertSharedConversation(conv: Conversation): Promise<void> {
+  try {
+    await fetchWithTimeout(
+      `${BASKET_API_URL}/quince/conversations/${encodeURIComponent(conv.id)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(conv),
+      },
+      4000,
+    )
+  } catch {
+    // non-fatal background sync
+  }
+}
+
+export async function deleteSharedConversation(chatId: string): Promise<void> {
+  try {
+    await fetchWithTimeout(
+      `${BASKET_API_URL}/quince/conversations/${encodeURIComponent(chatId)}`,
+      { method: 'DELETE' },
+      4000,
+    )
+  } catch {
+    // non-fatal background sync
+  }
+}
+
+export async function syncSharedConversations(
+  conversations: Conversation[],
+): Promise<QuinceSharedState | null> {
+  try {
+    const res = await fetchWithTimeout(
+      `${BASKET_API_URL}/quince/conversations/sync`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversations }),
+      },
+      5000,
+    )
+    if (!res.ok) return null
+    return (await res.json()) as QuinceSharedState
   } catch {
     return null
   }

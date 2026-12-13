@@ -235,12 +235,12 @@ describe('Quince UI component smoke tests', () => {
     const buttons = Array.from(container.querySelectorAll('button'))
     const cloudBtn = buttons.find((b) => b.textContent?.trim() === 'Cloud')
     expect(cloudBtn).toBeDefined()
-    expect(cloudBtn?.getAttribute('aria-pressed')).toBe('false')
+    expect(cloudBtn?.getAttribute('aria-pressed')).toBe('true')
 
     act(() => {
       cloudBtn?.click()
     })
-    expect(onUpdateSettings).toHaveBeenCalledWith({ cloud: true })
+    expect(onUpdateSettings).toHaveBeenCalledWith({ cloud: false })
     unmount()
   })
 

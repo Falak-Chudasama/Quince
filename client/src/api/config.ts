@@ -49,7 +49,7 @@ export const DEFAULT_SETTINGS = {
   retrieveNotes: true,
   synthesizeSpeech: false,
   rtsiEnabled: false,
-  cloud: false,
+  cloud: true,
   temperature: 0.3,
   maxTokens: 2048,
 }

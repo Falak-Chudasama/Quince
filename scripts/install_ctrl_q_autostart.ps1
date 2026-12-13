@@ -12,10 +12,26 @@ $cmdValue = "`"$pythonw`" `"$bridgeScript`""
 
 Set-ItemProperty -Path $runKeyPath -Name "QuinceHotkeyBridge" -Value $cmdValue
 
+# Also register an Interactive-logon Scheduled Task so Session-0 starters (start.bat / Control Center)
+# can trigger Session-1 launch cleanly via `schtasks /run /tn "Quince Hotkey Bridge"`.
+try {
+    $action = New-ScheduledTaskAction -Execute $pythonw -Argument "`"$bridgeScript`"" -WorkingDirectory $quinceRoot
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 365) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName "Quince Hotkey Bridge" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+} catch {
+    Write-Warning "Could not register Scheduled Task 'Quince Hotkey Bridge': $_"
+}
+
 $existing = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' or Name='python.exe'" |
     Where-Object { $_.CommandLine -like "*hotkey_bridge.py*" }
 if (-not $existing) {
-    Start-Process -FilePath $pythonw -ArgumentList "`"$bridgeScript`"" -WorkingDirectory $quinceRoot -WindowStyle Hidden
+    try {
+        schtasks.exe /run /tn "Quince Hotkey Bridge" | Out-Null
+    } catch {
+        Start-Process -FilePath $pythonw -ArgumentList "`"$bridgeScript`"" -WorkingDirectory $quinceRoot -WindowStyle Hidden
+    }
 }
 
-Write-Host "Registered HKCU Run entry 'QuinceHotkeyBridge' and ensured Session-1 Ctrl+Q listener is active."
+Write-Host "Registered HKCU Run + Interactive Task 'Quince Hotkey Bridge' and started Session-1 Ctrl+Q listener."

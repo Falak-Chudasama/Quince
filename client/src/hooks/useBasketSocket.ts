@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useReducer, useCallback } from 'react'
 import {
   BasketSettings,
   ChatMessage,
+  Conversation,
   IntegrationAuthAlert,
   SocketConnectionState,
 } from '../types/chat'
@@ -33,6 +34,13 @@ interface UseBasketSocketOptions {
   ) => void
   onNotifyError?: (message: string) => void
   onIntegrationAuthRequired?: (alert: IntegrationAuthAlert) => void
+  onRemoteStateUpdated?: (state: { cloud?: boolean; active_chat_id?: string | null }) => void
+  onRemoteConversationUpdated?: (payload: {
+    conversation: Conversation
+    active_chat_id?: string | null
+    source?: string
+  }) => void
+  onRemoteConversationDeleted?: (payload: { chat_id: string; active_chat_id?: string | null }) => void
 }
 
 export function useBasketSocket({
@@ -40,6 +48,9 @@ export function useBasketSocket({
   onUpdateMessage,
   onNotifyError,
   onIntegrationAuthRequired,
+  onRemoteStateUpdated,
+  onRemoteConversationUpdated,
+  onRemoteConversationDeleted,
 }: UseBasketSocketOptions) {
   const [connectionState, setConnectionState] =
     useState<SocketConnectionState>('connecting')
@@ -55,12 +66,18 @@ export function useBasketSocket({
     onUpdateMessage,
     onNotifyError,
     onIntegrationAuthRequired,
+    onRemoteStateUpdated,
+    onRemoteConversationUpdated,
+    onRemoteConversationDeleted,
   })
   callbacksRef.current = {
     onAppendMessage,
     onUpdateMessage,
     onNotifyError,
     onIntegrationAuthRequired,
+    onRemoteStateUpdated,
+    onRemoteConversationUpdated,
+    onRemoteConversationDeleted,
   }
 
   const wsRef = useRef<WebSocket | null>(null)
@@ -223,6 +240,43 @@ export function useBasketSocket({
         if (dataObj && 'connected' in dataObj) {
           setBridgeConnected(Boolean(dataObj.connected))
         }
+        return
+      }
+
+      if (evt.type === 'quince.state_updated' && evt.data && typeof evt.data === 'object') {
+        const d = evt.data as { cloud?: boolean; active_chat_id?: string | null }
+        callbacksRef.current.onRemoteStateUpdated?.(d)
+        return
+      }
+
+      if (evt.type === 'quince.conversation_updated' && evt.data && typeof evt.data === 'object') {
+        const d = evt.data as {
+          conversation?: Conversation
+          active_chat_id?: string | null
+          source?: string
+        }
+        if (d.conversation) {
+          callbacksRef.current.onRemoteConversationUpdated?.({
+            conversation: d.conversation,
+            active_chat_id: d.active_chat_id,
+            source: d.source,
+          })
+        }
+        return
+      }
+
+      if (evt.type === 'quince.conversation_deleted' && evt.data && typeof evt.data === 'object') {
+        const d = evt.data as { chat_id?: string; active_chat_id?: string | null }
+        if (d.chat_id) {
+          callbacksRef.current.onRemoteConversationDeleted?.({
+            chat_id: d.chat_id,
+            active_chat_id: d.active_chat_id,
+          })
+        }
+        return
+      }
+
+      if (evt.type === 'quince.turn_activity') {
         return
       }
 
@@ -952,6 +1006,16 @@ export function useBasketSocket({
     connect()
   }, [connect])
 
+  const sendSharedState = useCallback(
+    (patch: { cloud?: boolean; active_chat_id?: string | null }) => {
+      const ws = wsRef.current
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'quince.set_state', ...patch }))
+      }
+    },
+    [],
+  )
+
   return {
     connectionState,
     turnState,
@@ -968,6 +1032,7 @@ export function useBasketSocket({
     cancelTurn,
     stopAudioPlayback,
     reconnectNow,
+    sendSharedState,
   }
 }
 

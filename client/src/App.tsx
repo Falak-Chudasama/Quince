@@ -7,10 +7,13 @@ import { useBasketSocket } from './hooks/useBasketSocket'
 import {
   disconnectGoogleWorkspace,
   fetchGoogleWorkspaceStatus,
+  fetchQuinceSharedState,
   fetchTelemetrySnapshot,
   fetchTtsAudio,
   startGoogleWorkspaceAuth,
+  syncSharedConversations,
   toggleGoogleWorkspaceService,
+  updateQuinceSharedState,
 } from './api/basket'
 import { useToast } from './context/ToastContext'
 import { isEditableElement } from './lib/utils'
@@ -40,6 +43,9 @@ export const App: React.FC = () => {
     renameConversation,
     togglePinConversation,
     deleteConversation,
+    hydrateFromServer,
+    applyRemoteConversation,
+    applyRemoteDeletion,
   } = useConversations()
 
   const [googleStatus, setGoogleStatus] = useState<GoogleWorkspaceStatus | null>(null)
@@ -67,6 +73,7 @@ export const App: React.FC = () => {
     cancelTurn,
     stopAudioPlayback,
     reconnectNow,
+    sendSharedState,
   } = useBasketSocket({
     onAppendMessage: appendMessage,
     onUpdateMessage: updateMessage,
@@ -75,6 +82,20 @@ export const App: React.FC = () => {
       setAuthAlert(alert)
       push('error', alert.message)
       void refreshGoogleStatus()
+    },
+    onRemoteStateUpdated: (remote) => {
+      if (typeof remote.cloud === 'boolean') {
+        updateSettings({ cloud: remote.cloud })
+      }
+      if ('active_chat_id' in remote) {
+        setActiveId(remote.active_chat_id ?? null, false)
+      }
+    },
+    onRemoteConversationUpdated: ({ conversation, active_chat_id }) => {
+      applyRemoteConversation(conversation, active_chat_id)
+    },
+    onRemoteConversationDeleted: ({ chat_id, active_chat_id }) => {
+      applyRemoteDeletion(chat_id, active_chat_id)
     },
   })
 
@@ -146,14 +167,38 @@ export const App: React.FC = () => {
     [],
   )
 
+  const handleUpdateSettings = useCallback(
+    (patch: Parameters<typeof updateSettings>[0]) => {
+      updateSettings(patch)
+      if ('cloud' in patch && typeof patch.cloud === 'boolean') {
+        void updateQuinceSharedState({ cloud: patch.cloud })
+        sendSharedState({ cloud: patch.cloud })
+      }
+    },
+    [sendSharedState, updateSettings],
+  )
+
   useEffect(() => {
     void refreshTelemetry()
     void refreshGoogleStatus()
+    void (async () => {
+      const remote = await fetchQuinceSharedState()
+      if (remote) {
+        updateSettings({ cloud: Boolean(remote.cloud) })
+        const synced = await syncSharedConversations(conversations)
+        if (synced) {
+          hydrateFromServer(synced.conversations, remote.active_chat_id ?? synced.active_chat_id)
+        } else {
+          hydrateFromServer(remote.conversations, remote.active_chat_id)
+        }
+      }
+    })()
     const timer = window.setInterval(() => {
       void refreshTelemetry()
     }, 30000)
     return () => window.clearInterval(timer)
-  }, [refreshGoogleStatus, refreshTelemetry])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -537,7 +582,7 @@ export const App: React.FC = () => {
             settings={settings}
             prefillPrompt={prefillPrompt}
             onConsumePrefill={() => setPrefillPrompt(undefined)}
-            onUpdateSettings={updateSettings}
+            onUpdateSettings={handleUpdateSettings}
             onSendText={handleSendText}
             onStartVoice={handleStartVoice}
             onStopVoice={handleStopVoice}
@@ -564,7 +609,7 @@ export const App: React.FC = () => {
         googleStatus={googleStatus}
         googleBusy={googleBusy}
         onClose={() => setSettingsOpen(false)}
-        onUpdateSettings={updateSettings}
+        onUpdateSettings={handleUpdateSettings}
         onRefreshTelemetry={() => void refreshTelemetry()}
         onReconnectWs={reconnectNow}
         onRefreshGoogle={() => void refreshGoogleStatus()}
