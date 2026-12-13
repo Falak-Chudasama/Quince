@@ -1,13 +1,19 @@
 from quince_mcp.schemas.tool import QuinceTool
 
 from .handlers import (
+    _cancel_reminder,
     _cancel_timer,
+    _complete_reminder,
+    _create_reminder,
     _delete_note,
     _edit_note,
     _list_notes,
+    _list_reminders,
     _list_timers,
     _read_note,
     _set_timer,
+    _snooze_reminder,
+    _update_reminder,
     _write_note,
 )
 
@@ -280,17 +286,110 @@ timers = QuinceTool(
 
 
 
+create_reminder = QuinceTool(
+    tool_id=f"{base_tool_id}--reminders--create-reminder",
+    description=(
+        "CREATE A PERSISTENT TIMEZONE-AWARE REMINDER WITH OPTIONAL RECURRENCE. "
+        "Survives server restarts and delivers a Windows toast notification at due_at."
+    ),
+    handler=_create_reminder,
+    arguments={
+        "title": {"type": "string", "description": "Short reminder title."},
+        "due_at": {"type": "string", "description": "ISO-8601 due date/time, e.g. '2026-12-15T09:30:00+05:30'."},
+        "notes": {"type": "string", "description": "Optional additional details."},
+        "timezone": {"type": "string", "description": "IANA timezone name (e.g. 'Asia/Kolkata', 'UTC') or 'local'."},
+        "recurrence": {"type": "string", "description": "One of 'once', 'daily', 'weekly', 'weekdays', 'monthly'."},
+    },
+    required_arguments=["title", "due_at"],
+)
+
+list_reminders = QuinceTool(
+    tool_id=f"{base_tool_id}--reminders--list-reminders",
+    description="LIST PERSISTENT SCHEDULED, SNOOZED, OR COMPLETED REMINDERS.",
+    handler=_list_reminders,
+    arguments={
+        "include_completed": {"type": "boolean", "description": "Include completed/cancelled reminders (default false)."},
+        "status": {"type": "string", "description": "Optional filter: scheduled, snoozed, notified, completed, cancelled."},
+    },
+)
+
+update_reminder = QuinceTool(
+    tool_id=f"{base_tool_id}--reminders--update-reminder",
+    description="MODIFY AN EXISTING PERSISTENT REMINDER BY ID.",
+    handler=_update_reminder,
+    arguments={
+        "reminder_id": {"type": "string", "description": "Exact reminder_id (e.g. 'rem-...')."},
+        "title": {"type": "string", "description": "New title."},
+        "due_at": {"type": "string", "description": "New ISO-8601 due time."},
+        "notes": {"type": "string", "description": "Updated notes."},
+        "timezone": {"type": "string", "description": "Updated timezone."},
+        "recurrence": {"type": "string", "description": "Updated recurrence ('once', 'daily', 'weekly', 'weekdays', 'monthly')."},
+    },
+    required_arguments=["reminder_id"],
+)
+
+snooze_reminder = QuinceTool(
+    tool_id=f"{base_tool_id}--reminders--snooze-reminder",
+    description="SNOOZE A REMINDER BY N MINUTES.",
+    handler=_snooze_reminder,
+    arguments={
+        "reminder_id": {"type": "string", "description": "Exact reminder_id."},
+        "minutes": {"type": "integer", "description": "Minutes to snooze (default 15)."},
+    },
+    required_arguments=["reminder_id"],
+)
+
+complete_reminder = QuinceTool(
+    tool_id=f"{base_tool_id}--reminders--complete-reminder",
+    description="MARK A REMINDER COMPLETE (OR ADVANCE A RECURRING REMINDER TO ITS NEXT OCCURRENCE).",
+    handler=_complete_reminder,
+    arguments={
+        "reminder_id": {"type": "string", "description": "Exact reminder_id."},
+    },
+    required_arguments=["reminder_id"],
+)
+
+cancel_reminder = QuinceTool(
+    tool_id=f"{base_tool_id}--reminders--cancel-reminder",
+    description="CANCEL A PERSISTENT REMINDER PERMANENTLY.",
+    handler=_cancel_reminder,
+    arguments={
+        "reminder_id": {"type": "string", "description": "Exact reminder_id."},
+    },
+    required_arguments=["reminder_id"],
+)
+
+reminders = QuinceTool(
+    tool_id=f"{base_tool_id}--reminders",
+    description=(
+        "PERSISTENT WINDOWS REMINDERS. "
+        "Supports scheduled reminders across restarts, timezones, recurrence, snoozing, completion, and cancellation."
+    ),
+    kind="category",
+    children=[
+        create_reminder,
+        list_reminders,
+        update_reminder,
+        snooze_reminder,
+        complete_reminder,
+        cancel_reminder,
+    ],
+)
+
+
 productivity = QuinceTool(
     tool_id=base_tool_id,
     description=(
         "LOCAL PERSONAL PRODUCTIVITY TOOLS. "
-        "Includes Markdown note management and countdown timers. "
+        "Includes Markdown note management, persistent scheduled reminders, and countdown timers. "
         "Use notes for explicit note-taking requests. "
-        "Use timers for explicit countdown requests."
+        "Use reminders for scheduled/dated or recurring reminders. "
+        "Use timers for short duration countdown requests."
     ),
     kind="category",
     children=[
         notes,
+        reminders,
         timers,
     ],
 )
@@ -305,6 +404,14 @@ productivity_tool_tree = {
     f"{base_tool_id}--notes--list-notes": list_notes,
     f"{base_tool_id}--notes--edit-note": edit_note,
     f"{base_tool_id}--notes--delete-note": delete_note,
+
+    f"{base_tool_id}--reminders": reminders,
+    f"{base_tool_id}--reminders--create-reminder": create_reminder,
+    f"{base_tool_id}--reminders--list-reminders": list_reminders,
+    f"{base_tool_id}--reminders--update-reminder": update_reminder,
+    f"{base_tool_id}--reminders--snooze-reminder": snooze_reminder,
+    f"{base_tool_id}--reminders--complete-reminder": complete_reminder,
+    f"{base_tool_id}--reminders--cancel-reminder": cancel_reminder,
 
     f"{base_tool_id}--timers": timers,
     f"{base_tool_id}--timers--set-timer": set_timer,

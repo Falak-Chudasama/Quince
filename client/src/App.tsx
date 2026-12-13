@@ -1,11 +1,17 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { WifiOff, RefreshCw } from 'lucide-react'
-import { ChatMessage, TelemetrySnapshot } from './types/chat'
+import { WifiOff, RefreshCw, ShieldAlert } from 'lucide-react'
+import { ChatMessage, GoogleWorkspaceStatus, IntegrationAuthAlert, TelemetrySnapshot } from './types/chat'
 import { useConversations } from './hooks/useConversations'
 import { useSettings } from './hooks/useSettings'
 import { useBasketSocket } from './hooks/useBasketSocket'
-import { fetchTelemetrySnapshot, fetchTtsAudio } from './api/basket'
-import { useSound } from './context/SoundContext'
+import {
+  disconnectGoogleWorkspace,
+  fetchGoogleWorkspaceStatus,
+  fetchTelemetrySnapshot,
+  fetchTtsAudio,
+  startGoogleWorkspaceAuth,
+  toggleGoogleWorkspaceService,
+} from './api/basket'
 import { useToast } from './context/ToastContext'
 import { isEditableElement } from './lib/utils'
 import { Sidebar } from './components/Sidebar'
@@ -18,7 +24,6 @@ import { SettingsModal } from './components/SettingsModal'
 
 export const App: React.FC = () => {
   const { push } = useToast()
-  const { playEnter, playBack, playNotification, playFailed, playScroll } = useSound()
   const { settings, updateSettings } = useSettings()
 
   const {
@@ -36,6 +41,15 @@ export const App: React.FC = () => {
     togglePinConversation,
     deleteConversation,
   } = useConversations()
+
+  const [googleStatus, setGoogleStatus] = useState<GoogleWorkspaceStatus | null>(null)
+  const [googleBusy, setGoogleBusy] = useState(false)
+  const [authAlert, setAuthAlert] = useState<IntegrationAuthAlert | null>(null)
+
+  const refreshGoogleStatus = useCallback(async () => {
+    const gs = await fetchGoogleWorkspaceStatus()
+    if (gs) setGoogleStatus(gs)
+  }, [])
 
   const {
     connectionState,
@@ -57,8 +71,11 @@ export const App: React.FC = () => {
     onAppendMessage: appendMessage,
     onUpdateMessage: updateMessage,
     onNotifyError: (msg) => push('error', msg),
-    onTurnCompleted: playNotification,
-    onErrorSound: playFailed,
+    onIntegrationAuthRequired: (alert) => {
+      setAuthAlert(alert)
+      push('error', alert.message)
+      void refreshGoogleStatus()
+    },
   })
 
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
@@ -84,13 +101,80 @@ export const App: React.FC = () => {
     setTelemetry(snap)
   }, [settings.model])
 
+  const handleConnectGoogle = useCallback(
+    async (action: 'connect' | 'reauthorize', includeOrgDirectory: boolean) => {
+      setGoogleBusy(true)
+      try {
+        const res = await startGoogleWorkspaceAuth({ action, includeOrgDirectory })
+        if (res.authUrl && typeof window !== 'undefined') {
+          window.location.assign(res.authUrl)
+        } else {
+          push('error', res.error || 'Could not start Google Workspace authorization.')
+        }
+      } finally {
+        setGoogleBusy(false)
+      }
+    },
+    [push],
+  )
+
+  const handleDisconnectGoogle = useCallback(async () => {
+    setGoogleBusy(true)
+    try {
+      const next = await disconnectGoogleWorkspace()
+      if (next) {
+        setGoogleStatus(next)
+        setAuthAlert(null)
+        push('info', 'Disconnected Google Workspace.')
+      }
+    } finally {
+      setGoogleBusy(false)
+    }
+  }, [push])
+
+  const handleToggleGoogleService = useCallback(
+    async (serviceId: string, enabled: boolean) => {
+      setGoogleBusy(true)
+      try {
+        const next = await toggleGoogleWorkspaceService(serviceId, enabled)
+        if (next) setGoogleStatus(next)
+      } finally {
+        setGoogleBusy(false)
+      }
+    },
+    [],
+  )
+
   useEffect(() => {
     void refreshTelemetry()
+    void refreshGoogleStatus()
     const timer = window.setInterval(() => {
       void refreshTelemetry()
     }, 30000)
     return () => window.clearInterval(timer)
-  }, [refreshTelemetry])
+  }, [refreshGoogleStatus, refreshTelemetry])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const gState = params.get('google_auth')
+    if (!gState) return
+    if (gState === 'connected') {
+      push('success', 'Google Workspace connected cleanly.')
+      setAuthAlert(null)
+    } else if (gState === 'cancelled') {
+      push('info', 'Google Workspace authorization cancelled.')
+    } else if (gState === 'error') {
+      const reason = params.get('reason') || 'auth_failed'
+      push('error', `Google authorization failed (${reason}).`)
+    }
+    void refreshGoogleStatus()
+    params.delete('google_auth')
+    params.delete('reason')
+    const nextSearch = params.toString()
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
+    window.history.replaceState({}, '', nextUrl)
+  }, [push, refreshGoogleStatus])
 
   const stopMessagePlayback = useCallback(() => {
     if (messageAudioRef.current) {
@@ -112,7 +196,6 @@ export const App: React.FC = () => {
       const { blob, error } = await fetchTtsAudio(message.content, 'jane')
       if (!blob) {
         setSpeakingMessageId((curr) => (curr === message.id ? null : curr))
-        playFailed()
         push('error', error || 'Basket TTS is unavailable.')
         return
       }
@@ -127,7 +210,6 @@ export const App: React.FC = () => {
       audio.onerror = () => {
         URL.revokeObjectURL(url)
         setSpeakingMessageId((curr) => (curr === message.id ? null : curr))
-        playFailed()
         push('error', 'Failed to play Basket TTS audio.')
       }
       try {
@@ -135,7 +217,6 @@ export const App: React.FC = () => {
       } catch (playErr) {
         URL.revokeObjectURL(url)
         setSpeakingMessageId((curr) => (curr === message.id ? null : curr))
-        playFailed()
         push(
           'error',
           playErr instanceof Error
@@ -144,7 +225,7 @@ export const App: React.FC = () => {
         )
       }
     },
-    [playFailed, push, speakingMessageId, stopMessagePlayback],
+    [push, speakingMessageId, stopMessagePlayback],
   )
 
   const isSpeaking =
@@ -156,35 +237,31 @@ export const App: React.FC = () => {
   }, [stopAudioPlayback, stopMessagePlayback])
 
   const handleCancelAll = useCallback(() => {
-    playBack()
     stopMessagePlayback()
     stopAudioPlayback()
     if (turnState.phase !== 'idle' || isRecording) {
       cancelTurn()
     }
-  }, [cancelTurn, isRecording, playBack, stopAudioPlayback, stopMessagePlayback, turnState.phase])
+  }, [cancelTurn, isRecording, stopAudioPlayback, stopMessagePlayback, turnState.phase])
 
   const handleSendText = useCallback(
     (text: string) => {
-      playEnter()
       stopAllSpeaking()
       const conv = ensureConversation(text)
       void sendText(text, conv.id, conv.messages, settings)
     },
-    [ensureConversation, playEnter, sendText, settings, stopAllSpeaking],
+    [ensureConversation, sendText, settings, stopAllSpeaking],
   )
 
   const handleStartVoice = useCallback(() => {
-    playEnter()
     stopAllSpeaking()
     const conv = ensureConversation('Voice Session')
     void startVoice(conv.id, conv.messages, settings)
-  }, [ensureConversation, playEnter, settings, startVoice, stopAllSpeaking])
+  }, [ensureConversation, settings, startVoice, stopAllSpeaking])
 
   const handleStopVoice = useCallback(() => {
-    playBack()
     stopVoice()
-  }, [playBack, stopVoice])
+  }, [stopVoice])
 
   const handleEditAndResend = useCallback(
     (messageId: string, newContent: string) => {
@@ -193,10 +270,9 @@ export const App: React.FC = () => {
       if (idx === -1) return
       const priorHistory = activeConversation.messages.slice(0, idx)
       truncateFromMessage(activeConversation.id, messageId)
-      playEnter()
       void sendText(newContent, activeConversation.id, priorHistory, settings)
     },
-    [activeConversation, playEnter, sendText, settings, truncateFromMessage],
+    [activeConversation, sendText, settings, truncateFromMessage],
   )
 
   const handleRegenerate = useCallback(
@@ -217,20 +293,18 @@ export const App: React.FC = () => {
       const userPrompt = activeConversation.messages[userIdx]
       const priorHistory = activeConversation.messages.slice(0, userIdx)
       truncateFromMessage(activeConversation.id, userPrompt.id)
-      playEnter()
       void sendText(userPrompt.content, activeConversation.id, priorHistory, settings)
     },
-    [activeConversation, playEnter, sendText, settings, truncateFromMessage],
+    [activeConversation, sendText, settings, truncateFromMessage],
   )
 
   const handleNewChat = useCallback(() => {
-    playEnter()
     stopMessagePlayback()
     startNewDraft()
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
       setSidebarOpen(false)
     }
-  }, [playEnter, startNewDraft, stopMessagePlayback])
+  }, [startNewDraft, stopMessagePlayback])
 
   // Global keyboard shortcuts (Ctrl+K, Ctrl+Shift+O, Ctrl+B, Esc, Y/N confirmations)
   useEffect(() => {
@@ -248,7 +322,6 @@ export const App: React.FC = () => {
       }
       if (mod && e.key.toLowerCase() === 'b') {
         e.preventDefault()
-        playScroll()
         setSidebarOpen((prev) => !prev)
         return
       }
@@ -280,11 +353,9 @@ export const App: React.FC = () => {
         const lower = e.key.toLowerCase()
         if (lower === 'y') {
           e.preventDefault()
-          playEnter()
           sendAwaitUserAnswer('yes')
         } else if (lower === 'n') {
           e.preventDefault()
-          playBack()
           sendAwaitUserAnswer('no')
         }
       }
@@ -297,9 +368,6 @@ export const App: React.FC = () => {
     handleNewChat,
     isRecording,
     isSpeaking,
-    playBack,
-    playEnter,
-    playScroll,
     searchOpen,
     sendAwaitUserAnswer,
     settingsOpen,
@@ -318,7 +386,6 @@ export const App: React.FC = () => {
         activeId={activeId}
         onCloseMobile={() => setSidebarOpen(false)}
         onSelectConversation={(id) => {
-          playScroll()
           setActiveId(id)
           if (typeof window !== 'undefined' && window.innerWidth < 1024) {
             setSidebarOpen(false)
@@ -329,7 +396,6 @@ export const App: React.FC = () => {
         onTogglePin={togglePinConversation}
         onRename={renameConversation}
         onDelete={(id) => {
-          playBack()
           deleteConversation(id)
         }}
       />
@@ -343,14 +409,12 @@ export const App: React.FC = () => {
           turnPhase={turnState.phase}
           isSpeaking={isSpeaking}
           onToggleSidebar={() => {
-            playScroll()
             setSidebarOpen((prev) => !prev)
           }}
           onRenameTitle={(nextTitle) => {
             if (activeConversation) renameConversation(activeConversation.id, nextTitle)
           }}
           onStopSpeaking={() => {
-            playBack()
             stopAllSpeaking()
           }}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -371,6 +435,31 @@ export const App: React.FC = () => {
               <RefreshCw className="h-3 w-3" />
               <span>Retry</span>
             </button>
+          </div>
+        )}
+
+        {authAlert && (
+          <div className="px-4 py-2 bg-amber-500/15 dark:bg-amber-500/10 border-b border-amber-500/25 flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-stone-800 dark:text-stone-200 min-w-0">
+              <ShieldAlert className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+              <span className="truncate">{authAlert.message}</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleConnectGoogle('reauthorize', false)}
+                className="btn-interactive focus-ring inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold bg-amber-500 text-stone-950 hover:bg-amber-400"
+              >
+                Reauthorize
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="btn-interactive focus-ring inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold bg-white dark:bg-stone-800 border border-black/[0.08] dark:border-white/[0.10]"
+              >
+                Open Settings
+              </button>
+            </div>
           </div>
         )}
 
@@ -396,7 +485,6 @@ export const App: React.FC = () => {
               onRegenerate={handleRegenerate}
               onToggleSpeakMessage={(msg) => void handleToggleSpeakMessage(msg)}
               onAnswerAwaitUser={(ans) => {
-                playEnter()
                 sendAwaitUserAnswer(ans)
               }}
               onStartVoiceReply={handleStartVoice}
@@ -429,7 +517,6 @@ export const App: React.FC = () => {
         conversations={conversations}
         onClose={() => setSearchOpen(false)}
         onSelect={(id) => {
-          playScroll()
           setActiveId(id)
         }}
       />
@@ -439,10 +526,16 @@ export const App: React.FC = () => {
         settings={settings}
         connectionState={connectionState}
         telemetry={telemetry}
+        googleStatus={googleStatus}
+        googleBusy={googleBusy}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={updateSettings}
         onRefreshTelemetry={() => void refreshTelemetry()}
         onReconnectWs={reconnectNow}
+        onRefreshGoogle={() => void refreshGoogleStatus()}
+        onConnectGoogle={(action, incDir) => void handleConnectGoogle(action, incDir)}
+        onDisconnectGoogle={() => void handleDisconnectGoogle()}
+        onToggleGoogleService={(svcId, en) => void handleToggleGoogleService(svcId, en)}
       />
     </div>
   )

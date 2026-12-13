@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useReducer, useCallback } from 'react'
 import {
   BasketSettings,
   ChatMessage,
+  IntegrationAuthAlert,
   SocketConnectionState,
 } from '../types/chat'
 import { BASKET_WS_URL } from '../api/config'
@@ -31,16 +32,14 @@ interface UseBasketSocketOptions {
     updater: (msg: ChatMessage) => ChatMessage,
   ) => void
   onNotifyError?: (message: string) => void
-  onTurnCompleted?: () => void
-  onErrorSound?: () => void
+  onIntegrationAuthRequired?: (alert: IntegrationAuthAlert) => void
 }
 
 export function useBasketSocket({
   onAppendMessage,
   onUpdateMessage,
   onNotifyError,
-  onTurnCompleted,
-  onErrorSound,
+  onIntegrationAuthRequired,
 }: UseBasketSocketOptions) {
   const [connectionState, setConnectionState] =
     useState<SocketConnectionState>('connecting')
@@ -55,15 +54,13 @@ export function useBasketSocket({
     onAppendMessage,
     onUpdateMessage,
     onNotifyError,
-    onTurnCompleted,
-    onErrorSound,
+    onIntegrationAuthRequired,
   })
   callbacksRef.current = {
     onAppendMessage,
     onUpdateMessage,
     onNotifyError,
-    onTurnCompleted,
-    onErrorSound,
+    onIntegrationAuthRequired,
   }
 
   const wsRef = useRef<WebSocket | null>(null)
@@ -235,6 +232,20 @@ export function useBasketSocket({
         return
       }
 
+      if (evt.type === 'integration.auth_required' && evt.data && typeof evt.data === 'object') {
+        const d = evt.data as Record<string, unknown>
+        callbacksRef.current.onIntegrationAuthRequired?.({
+          provider: String(d.provider || 'google_workspace'),
+          service: String(d.service || ''),
+          error: String(d.error || ''),
+          message: String(d.message || 'Google Workspace authorization required.'),
+          missing_scopes: Array.isArray(d.missing_scopes)
+            ? d.missing_scopes.map((s) => String(s))
+            : [],
+        })
+        return
+      }
+
       const next = turnRuntimeReducer(prev, { type: 'ws_event', event: evt })
       turnStateRef.current = next
       dispatch({ type: 'ws_event', event: evt })
@@ -311,7 +322,6 @@ export function useBasketSocket({
           syncAssistantMessage(next, false)
         }
         voiceTurnTargetRef.current = null
-        callbacksRef.current.onTurnCompleted?.()
       } else if (evt.type === 'cancelled') {
         cancelPendingRafFlush()
         notifyStreamingListeners(null)
@@ -337,7 +347,6 @@ export function useBasketSocket({
         syncAssistantMessage(next, false, { error: errMsg })
         voiceTurnTargetRef.current = null
         callbacksRef.current.onNotifyError?.(errMsg)
-        callbacksRef.current.onErrorSound?.()
       }
     },
     [cancelPendingRafFlush, cleanupVoiceCapture, notifyStreamingListeners, scheduleStreamingFlush, syncAssistantMessage],
@@ -625,7 +634,14 @@ export function useBasketSocket({
     }
     const ws = wsRef.current
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'await_user_response', answer: trimmed }))
+      ws.send(
+        JSON.stringify({
+          type: 'await_user_response',
+          answer: trimmed,
+          action_id: current.awaitUser?.action_id,
+          approval_token: current.awaitUser?.approval_token,
+        }),
+      )
     } else {
       callbacksRef.current.onNotifyError?.('WebSocket disconnected before sending approval.')
     }
@@ -642,7 +658,6 @@ export function useBasketSocket({
         callbacksRef.current.onNotifyError?.(
           'Connect to Basket WebSocket to use live voice streaming.',
         )
-        callbacksRef.current.onErrorSound?.()
         return
       }
 
@@ -769,7 +784,6 @@ export function useBasketSocket({
         const errMsg = err instanceof Error ? err.message : 'Unable to access microphone.'
         resetActiveTurnInFinally(errMsg)
         callbacksRef.current.onNotifyError?.(errMsg)
-        callbacksRef.current.onErrorSound?.()
       }
     },
     [cleanupVoiceCapture, resetActiveTurnInFinally],

@@ -23,6 +23,13 @@ try:
 except Exception:
     pass
 
+# Start persistent reminder recovery & notification scheduler
+try:
+    from quince_mcp.tools.productivity.reminders import get_reminder_store
+    get_reminder_store().start_scheduler()
+except Exception:
+    pass
+
 
 async def _describe_children(tool, include_hidden: bool = False):
     children = []

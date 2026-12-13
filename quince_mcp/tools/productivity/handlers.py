@@ -366,3 +366,72 @@ def _cancel_timer(timer_id: str):
         "timer_id": timer_id,
         "label": str(timer["label"])
     }
+
+
+
+def _create_reminder(
+    title: str,
+    due_at: str,
+    notes: str = "",
+    timezone: str = "local",
+    recurrence: str = "once",
+):
+    from quince_mcp.tools.productivity.reminders import get_reminder_store
+
+    return get_reminder_store().create_reminder(
+        title=title,
+        due_at=due_at,
+        notes=notes,
+        timezone_name=timezone,
+        recurrence=recurrence,
+    )
+
+
+def _list_reminders(include_completed: bool = False, status: str | None = None):
+    from quince_mcp.tools.productivity.reminders import get_reminder_store
+
+    return get_reminder_store().list_reminders(
+        include_completed=include_completed,
+        status=status,
+    )
+
+
+def _update_reminder(
+    reminder_id: str,
+    title: str | None = None,
+    due_at: str | None = None,
+    notes: str | None = None,
+    timezone: str | None = None,
+    recurrence: str | None = None,
+):
+    from quince_mcp.tools.productivity.reminders import get_reminder_store
+
+    return get_reminder_store().update_reminder(
+        reminder_id=reminder_id,
+        title=title,
+        due_at=due_at,
+        notes=notes,
+        timezone_name=timezone,
+        recurrence=recurrence,
+    )
+
+
+def _snooze_reminder(reminder_id: str, minutes: int = 15):
+    from quince_mcp.tools.productivity.reminders import get_reminder_store
+
+    return get_reminder_store().snooze_reminder(
+        reminder_id=reminder_id,
+        minutes=minutes,
+    )
+
+
+def _complete_reminder(reminder_id: str):
+    from quince_mcp.tools.productivity.reminders import get_reminder_store
+
+    return get_reminder_store().complete_reminder(reminder_id=reminder_id)
+
+
+def _cancel_reminder(reminder_id: str):
+    from quince_mcp.tools.productivity.reminders import get_reminder_store
+
+    return get_reminder_store().cancel_reminder(reminder_id=reminder_id)

@@ -8,6 +8,7 @@ client/.env.local
 qwen3-tts/
 .vscode/
 quince_notes/
+data/*.db*
 .DS_Store
 Thumbs.db
 *.log

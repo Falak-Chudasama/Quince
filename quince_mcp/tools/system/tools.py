@@ -43,6 +43,21 @@ from .handlers import (
     _get_wifi_status,
     _set_volume_level,
 )
+from .audio_devices import (
+    list_audio_devices as _list_audio_devices,
+    get_audio_device_state as _get_audio_device_state,
+    get_default_input_device as _get_default_input_device,
+    get_default_output_device as _get_default_output_device,
+    set_default_input_device as _set_default_input_device,
+    set_default_output_device as _set_default_output_device,
+    set_microphone_mute as _set_microphone_mute,
+)
+from .diagnostics import (
+    get_battery_health as _get_battery_health,
+    get_storage_health as _get_storage_health,
+    inspect_services as _inspect_services,
+    inspect_scheduled_tasks as _inspect_scheduled_tasks,
+)
 
 
 base_tool_id = "root--system"
@@ -651,13 +666,123 @@ empty_recycle_bin = QuinceTool(
     handler=_empty_recycle_bin
 )
 
+audio = QuinceTool(
+    tool_id=f"{base_tool_id}--audio",
+    description=(
+        "WINDOWS AUDIO DEVICE MANAGEMENT (SPEAKERS, HEADPHONES, MICROPHONES). "
+        "List input/output endpoints, inspect device state, get or set default input/output devices, and mute/unmute microphone."
+    ),
+    kind="category",
+    children=[
+        QuinceTool(
+            tool_id=f"{base_tool_id}--audio--list-audio-devices",
+            description="LIST ACTIVE WINDOWS AUDIO OUTPUT AND/OR INPUT DEVICES.",
+            handler=_list_audio_devices,
+            arguments={
+                "direction": {"type": "string", "description": "'all', 'output', or 'input' (default 'all')."},
+            },
+        ),
+        QuinceTool(
+            tool_id=f"{base_tool_id}--audio--get-audio-device-state",
+            description="GET STATE, VOLUME PERCENT, AND MUTE STATUS FOR AN AUDIO DEVICE.",
+            handler=_get_audio_device_state,
+            arguments={
+                "device_id": {"type": "string", "description": "Exact Windows endpoint ID."},
+                "device_name": {"type": "string", "description": "Device friendly name substring."},
+                "direction": {"type": "string", "description": "'output' or 'input' if no device_id/name given."},
+            },
+        ),
+        QuinceTool(
+            tool_id=f"{base_tool_id}--audio--get-default-input-device",
+            description="GET THE CURRENT WINDOWS DEFAULT MICROPHONE / INPUT DEVICE.",
+            handler=_get_default_input_device,
+        ),
+        QuinceTool(
+            tool_id=f"{base_tool_id}--audio--get-default-output-device",
+            description="GET THE CURRENT WINDOWS DEFAULT SPEAKER / OUTPUT DEVICE.",
+            handler=_get_default_output_device,
+        ),
+        QuinceTool(
+            tool_id=f"{base_tool_id}--audio--set-default-input-device",
+            description="SET THE WINDOWS DEFAULT INPUT (MICROPHONE) DEVICE AFTER VALIDATING DEVICE IDENTITY.",
+            handler=_set_default_input_device,
+            arguments={
+                "device_id": {"type": "string", "description": "Exact active capture endpoint ID."},
+                "device_name": {"type": "string", "description": "Exact or partial friendly name of active microphone."},
+            },
+        ),
+        QuinceTool(
+            tool_id=f"{base_tool_id}--audio--set-default-output-device",
+            description="SET THE WINDOWS DEFAULT OUTPUT (SPEAKER/HEADPHONES) DEVICE AFTER VALIDATING DEVICE IDENTITY.",
+            handler=_set_default_output_device,
+            arguments={
+                "device_id": {"type": "string", "description": "Exact active render endpoint ID."},
+                "device_name": {"type": "string", "description": "Exact or partial friendly name of active output device."},
+            },
+        ),
+        QuinceTool(
+            tool_id=f"{base_tool_id}--audio--set-microphone-mute",
+            description="MUTE OR UNMUTE THE DEFAULT OR SPECIFIED WINDOWS MICROPHONE.",
+            handler=_set_microphone_mute,
+            arguments={
+                "muted": {"type": "boolean", "description": "True to mute microphone, False to unmute."},
+                "device_id": {"type": "string", "description": "Optional microphone endpoint ID."},
+                "device_name": {"type": "string", "description": "Optional microphone friendly name."},
+            },
+            required_arguments=["muted"],
+        ),
+    ],
+)
+
+diagnostics = QuinceTool(
+    tool_id=f"{base_tool_id}--diagnostics",
+    description=(
+        "READ-ONLY WINDOWS HARDWARE AND OS DIAGNOSTICS. "
+        "Battery wear/design vs full-charge capacity & cycles, disk/SMART health, Windows services, and scheduled tasks."
+    ),
+    kind="category",
+    children=[
+        QuinceTool(
+            tool_id=f"{base_tool_id}--diagnostics--get-battery-health",
+            description="GET BATTERY DESIGN CAPACITY, FULL CHARGE CAPACITY, WEAR PERCENT, AND CYCLE COUNT.",
+            handler=_get_battery_health,
+        ),
+        QuinceTool(
+            tool_id=f"{base_tool_id}--diagnostics--get-storage-health",
+            description="GET PHYSICAL STORAGE HEALTH STATUS AND SMART RELIABILITY COUNTERS WHEN SUPPORTED.",
+            handler=_get_storage_health,
+        ),
+        QuinceTool(
+            tool_id=f"{base_tool_id}--diagnostics--inspect-services",
+            description="INSPECT WINDOWS SERVICES (READ-ONLY) BY OPTIONAL NAME OR STATUS FILTER.",
+            handler=_inspect_services,
+            arguments={
+                "name_filter": {"type": "string", "description": "Optional substring filter on service name or display name."},
+                "status_filter": {"type": "string", "description": "Optional status filter (e.g. 'running', 'stopped')."},
+                "limit": {"type": "integer", "description": "Max entries (default 50)."},
+            },
+        ),
+        QuinceTool(
+            tool_id=f"{base_tool_id}--diagnostics--inspect-scheduled-tasks",
+            description="INSPECT WINDOWS SCHEDULED TASKS (READ-ONLY) WITH STATUS AND NEXT RUN TIME.",
+            handler=_inspect_scheduled_tasks,
+            arguments={
+                "name_filter": {"type": "string", "description": "Optional substring filter on task name."},
+                "include_microsoft": {"type": "boolean", "description": "Include \\Microsoft\\ built-in tasks (default false)."},
+                "limit": {"type": "integer", "description": "Max entries (default 50)."},
+            },
+        ),
+    ],
+)
+
 system = QuinceTool(
     tool_id=base_tool_id,
     description=(
         "USE FOR DIRECT INTERACTION WITH THIS WINDOWS COMPUTER. "
         "Includes hardware telemetry (CPU, RAM, GPU, battery, disk, uptime, processes), "
         "application launch & management (launch app, kill process, open windows), "
-        "display & screenshots, network diagnostics, Wi-Fi status, clipboard control, media/volume control, "
+        "display & screenshots, network diagnostics, Wi-Fi status, clipboard control, media/volume & audio device control, "
+        "system diagnostics (battery health, storage SMART, services, scheduled tasks), "
         "desktop notifications, command execution, recycle bin cleaning, and system power (lock, sleep, restart, shutdown)."
     ),
     kind="category",
@@ -667,6 +792,8 @@ system = QuinceTool(
         network,
         clipboard,
         media,
+        audio,
+        diagnostics,
         notifications,
         lock_workstation,
         sleep_system,
@@ -727,6 +854,14 @@ system_tool_tree = {
     f"{base_tool_id}--media--volume-down": volume_down,
     f"{base_tool_id}--media--set-volume": set_volume_level,
     f"{base_tool_id}--media--toggle-mute": toggle_mute,
+
+    # Audio devices
+    f"{base_tool_id}--audio": audio,
+    **{child.tool_id: child for child in audio.children},
+
+    # Diagnostics
+    f"{base_tool_id}--diagnostics": diagnostics,
+    **{child.tool_id: child for child in diagnostics.children},
 
     # Notifications
     f"{base_tool_id}--notifications": notifications,

@@ -1,5 +1,5 @@
 import { BASKET_API_URL, QUINCE_API_URL } from './config'
-import { TelemetrySnapshot } from '../types/chat'
+import { GoogleWorkspaceStatus, TelemetrySnapshot } from '../types/chat'
 
 async function fetchWithTimeout(
   url: string,
@@ -214,5 +214,86 @@ export async function fetchTtsAudio(
           ? `Basket TTS request failed: ${err.message}`
           : 'Basket TTS service is unreachable.',
     }
+  }
+}
+
+export async function fetchGoogleWorkspaceStatus(): Promise<GoogleWorkspaceStatus | null> {
+  try {
+    const res = await fetchWithTimeout(`${BASKET_API_URL}/integrations/google/status`, {}, 4500)
+    if (!res.ok) return null
+    return (await res.json()) as GoogleWorkspaceStatus
+  } catch {
+    return null
+  }
+}
+
+export async function startGoogleWorkspaceAuth(options?: {
+  services?: string[]
+  includeOrgDirectory?: boolean
+  action?: 'connect' | 'reauthorize'
+}): Promise<{ authUrl?: string; error?: string }> {
+  try {
+    const endpoint =
+      options?.action === 'reauthorize'
+        ? `${BASKET_API_URL}/integrations/google/reauthorize`
+        : `${BASKET_API_URL}/integrations/google/authorize`
+    const res = await fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fruit: 'quince',
+          services: options?.services,
+          include_org_directory: Boolean(options?.includeOrgDirectory),
+          action: options?.action || 'connect',
+        }),
+      },
+      6000,
+    )
+    const data = (await res.json().catch(() => ({}))) as { auth_url?: string; detail?: string }
+    if (!res.ok || !data.auth_url) {
+      return { error: data.detail || `Failed to start Google authorization (HTTP ${res.status})` }
+    }
+    return { authUrl: data.auth_url }
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : 'Unable to contact Basket authorization endpoint.',
+    }
+  }
+}
+
+export async function disconnectGoogleWorkspace(): Promise<GoogleWorkspaceStatus | null> {
+  try {
+    const res = await fetchWithTimeout(
+      `${BASKET_API_URL}/integrations/google/disconnect`,
+      { method: 'POST' },
+      6000,
+    )
+    if (!res.ok) return null
+    return (await res.json()) as GoogleWorkspaceStatus
+  } catch {
+    return null
+  }
+}
+
+export async function toggleGoogleWorkspaceService(
+  service: string,
+  enabled: boolean,
+): Promise<GoogleWorkspaceStatus | null> {
+  try {
+    const res = await fetchWithTimeout(
+      `${BASKET_API_URL}/integrations/google/services`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service, enabled }),
+      },
+      5000,
+    )
+    if (!res.ok) return null
+    return (await res.json()) as GoogleWorkspaceStatus
+  } catch {
+    return null
   }
 }

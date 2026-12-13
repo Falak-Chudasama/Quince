@@ -69,9 +69,36 @@ export const AwaitUserCard: React.FC<AwaitUserCardProps> = ({
             )}
           </div>
 
-          <p className="mt-1 text-sm text-stone-900 dark:text-stone-100 leading-relaxed">
+          <p className="mt-1 text-sm font-medium text-stone-900 dark:text-stone-100 leading-relaxed">
             {prompt.question}
           </p>
+
+          {prompt.preview && (
+            <div className="mt-2.5 rounded-xl border border-black/[0.07] dark:border-white/[0.10] bg-white/80 dark:bg-stone-950/70 p-3 space-y-2">
+              {prompt.preview.risk_level && (
+                <div className="flex items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-wider text-stone-500 dark:text-stone-400">
+                  <span>{prompt.preview.tool_id}</span>
+                  <span className="rounded-full px-2 py-0.5 bg-quince-200/70 dark:bg-quince-400/15 text-quince-700 dark:text-quince-300 font-semibold">
+                    {prompt.preview.risk_level}
+                  </span>
+                </div>
+              )}
+              {prompt.preview.fields.length > 0 && (
+                <div className="space-y-1.5 text-xs">
+                  {prompt.preview.fields.map((field, idx) => (
+                    <div key={`${field.label}-${idx}`} className="flex flex-col sm:flex-row sm:gap-2">
+                      <span className="font-mono text-[11px] text-stone-500 dark:text-stone-400 sm:w-32 shrink-0">
+                        {field.label}:
+                      </span>
+                      <span className="text-stone-900 dark:text-stone-100 whitespace-pre-wrap break-words flex-1">
+                        {field.value}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {isAnswered && prompt.answer ? (
             <div className="mt-2.5 inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium bg-stone-900/[0.06] dark:bg-white/[0.08] text-stone-700 dark:text-stone-200">
@@ -88,7 +115,7 @@ export const AwaitUserCard: React.FC<AwaitUserCardProps> = ({
                     className="btn-interactive focus-ring inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold bg-stone-900 text-white dark:bg-quince-400 dark:text-stone-950 hover:opacity-90"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    <span>Approve (Yes)</span>
+                    <span>{prompt.preview?.approve_label || 'Approve (Yes)'}</span>
                   </button>
                   <button
                     type="button"
@@ -96,7 +123,7 @@ export const AwaitUserCard: React.FC<AwaitUserCardProps> = ({
                     className="btn-interactive focus-ring inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold border border-black/[0.09] dark:border-white/[0.12] bg-white dark:bg-stone-850 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800"
                   >
                     <X className="h-3.5 w-3.5" />
-                    <span>Decline (No)</span>
+                    <span>{prompt.preview?.cancel_label || 'Decline (No)'}</span>
                   </button>
                 </div>
               )}

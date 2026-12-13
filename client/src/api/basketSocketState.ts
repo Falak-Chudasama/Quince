@@ -1,4 +1,4 @@
-import { AwaitUserPrompt, RtsiStep, TurnPhase } from '../types/chat'
+import { AwaitUserPrompt, ConfirmationPreview, RtsiStep, TurnPhase } from '../types/chat'
 import { createId } from '../lib/utils'
 
 export interface IncomingBasketEvent {
@@ -303,14 +303,50 @@ export function turnRuntimeReducer(
 
         case 'rtsi.await_user': {
           const kind = typeof payload?.kind === 'string' ? payload.kind : 'confirmation'
+          const previewRaw = asRecord(payload?.preview)
+          const rawFields = Array.isArray(previewRaw?.fields) ? previewRaw.fields : []
+          const preview: ConfirmationPreview | undefined = previewRaw
+            ? {
+                title: String(previewRaw.title || payload?.question || 'Confirm action?'),
+                summary: String(previewRaw.summary || ''),
+                risk_level: String(previewRaw.risk_level || ''),
+                tool_id: String(previewRaw.tool_id || ''),
+                target_account:
+                  typeof previewRaw.target_account === 'string'
+                    ? previewRaw.target_account
+                    : undefined,
+                target_resource:
+                  typeof previewRaw.target_resource === 'string'
+                    ? previewRaw.target_resource
+                    : undefined,
+                fields: rawFields
+                  .map((f) => {
+                    const rec = asRecord(f)
+                    if (!rec) return null
+                    return {
+                      label: String(rec.label || ''),
+                      value: String(rec.value || ''),
+                    }
+                  })
+                  .filter((f): f is { label: string; value: string } => f !== null && f.label.length > 0),
+                approve_label:
+                  typeof previewRaw.approve_label === 'string' ? previewRaw.approve_label : undefined,
+                cancel_label:
+                  typeof previewRaw.cancel_label === 'string' ? previewRaw.cancel_label : undefined,
+              }
+            : undefined
           const question =
-            typeof payload?.question === 'string'
+            preview?.title ||
+            (typeof payload?.question === 'string'
               ? payload.question
               : typeof data === 'string'
                 ? data
-                : 'Confirmation needed to continue.'
+                : 'Confirmation needed to continue.')
           const timeout_s =
             typeof payload?.timeout_s === 'number' ? payload.timeout_s : 60
+          const action_id = typeof payload?.action_id === 'string' ? payload.action_id : undefined
+          const approval_token =
+            typeof payload?.approval_token === 'string' ? payload.approval_token : undefined
           return {
             ...state,
             phase: 'awaiting_user',
@@ -321,6 +357,9 @@ export function turnRuntimeReducer(
               question,
               timeout_s,
               status: 'pending',
+              action_id,
+              approval_token,
+              preview,
             },
             rtsiSteps: [
               ...state.rtsiSteps,
@@ -329,7 +368,7 @@ export function turnRuntimeReducer(
                 timestamp: Date.now(),
                 kind: 'await_user',
                 label: kind === 'confirmation' ? 'Approval required' : 'Question for you',
-                detail: question,
+                detail: preview?.summary || question,
                 status: 'waiting',
               },
             ],

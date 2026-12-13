@@ -26,6 +26,23 @@ export interface RtsiStep {
   status: 'running' | 'completed' | 'waiting' | 'error'
 }
 
+export interface ConfirmationPreviewField {
+  label: string
+  value: string
+}
+
+export interface ConfirmationPreview {
+  title: string
+  summary: string
+  risk_level: string
+  tool_id: string
+  target_account?: string
+  target_resource?: string
+  fields: ConfirmationPreviewField[]
+  approve_label?: string
+  cancel_label?: string
+}
+
 export interface AwaitUserPrompt {
   id: string
   kind: 'confirmation' | 'question' | string
@@ -33,6 +50,42 @@ export interface AwaitUserPrompt {
   timeout_s?: number
   status: 'pending' | 'answered' | 'expired'
   answer?: string
+  action_id?: string
+  approval_token?: string
+  preview?: ConfirmationPreview
+}
+
+export interface GoogleWorkspaceServiceStatus {
+  id: string
+  label: string
+  description: string
+  enabled: boolean
+  status: 'connected' | 'needs_authorization' | 'disabled' | 'not_connected' | string
+  missing_scopes: string[]
+}
+
+export interface GoogleWorkspaceStatus {
+  oauth_configured: boolean
+  status: 'connected' | 'needs_reauth' | 'disconnected' | string
+  token_status: 'valid' | 'expired' | 'revoked' | 'missing' | string
+  needs_reauth: boolean
+  account: {
+    email?: string
+    name?: string
+    picture?: string
+  } | null
+  granted_scopes: string[]
+  last_auth_at: string | null
+  last_error: string
+  services: GoogleWorkspaceServiceStatus[]
+}
+
+export interface IntegrationAuthAlert {
+  provider: string
+  service: string
+  error: string
+  message: string
+  missing_scopes: string[]
 }
 
 export interface ChatMessage {
