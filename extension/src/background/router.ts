@@ -2,7 +2,14 @@ import { BridgeError } from '../shared/errors.js';
 import { ensureInjected } from './inject.js';
 import { log } from './logger.js';
 import { waitForNetIdle } from './net-idle.js';
-import { createConfirmationToken, evaluateRisk, validateAndConsumeToken } from './risk.js';
+import {
+  buildOperationDigest,
+  createConfirmationToken,
+  evaluateRisk,
+  isActivationOrSubmitKey,
+  isMutatingAction,
+  validateAndConsumeToken,
+} from './risk.js';
 import { beginSession, endSession } from './session.js';
 import { getSessionState } from './settings.js';
 import {
@@ -54,11 +61,12 @@ const handlers: Record<string, MethodHandler> = {
     return await closeTab(params.tab_id);
   },
   'tabs.navigate': async (params) => {
+    const startTime = Date.now();
+    const preTab = await chrome.tabs.get(params.tab_id).catch(() => null);
+    const preUrl = preTab?.url || '';
+    const preTitle = preTab?.title || '';
     await navigateTab(params.tab_id, params.action, params.url);
-    // Wait for settle
-    await waitForNetIdle(params.tab_id, 300, 5000);
-    // Content script state change
-    return await forwardToContent(params.tab_id, 'tabs.navigate', params);
+    return await buildNavigationStateChange(params.tab_id, preUrl, preTitle, Date.now() - startTime);
   },
 
   // Page reads
@@ -101,18 +109,39 @@ async function captureTabScreenshot(tabId: number): Promise<any> {
   if (!controlled) {
     throw new BridgeError('tab_not_controlled', `Tab ${tabId} is not controlled by Quince`);
   }
+  const s = await getSessionState();
   const tab = await chrome.tabs.get(tabId);
   if (!tab || !tab.windowId) {
     throw new BridgeError('tab_not_found', `Tab ${tabId} was not found.`);
   }
   if (!tab.active) {
     await chrome.tabs.update(tabId, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
     await new Promise((r) => setTimeout(r, 100));
   }
-  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
-    format: 'jpeg',
-    quality: 70,
-  });
+
+  // Temporarily hide extension overlay so it isn't baked into the visual screenshot
+  if (s.activeSessionId && !s.paused) {
+    await new Promise<void>((resolve) => {
+      chrome.tabs.sendMessage(tabId, { type: 'set_indicator', active: false }, { frameId: 0 }, () => {
+        if (chrome.runtime.lastError) {}
+        resolve();
+      });
+    });
+  }
+  let dataUrl = '';
+  try {
+    dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+      format: 'jpeg',
+      quality: 70,
+    });
+  } finally {
+    if (s.activeSessionId && !s.paused) {
+      chrome.tabs.sendMessage(tabId, { type: 'set_indicator', active: true }, { frameId: 0 }, () => {
+        if (chrome.runtime.lastError) {}
+      });
+    }
+  }
   const prefix = 'data:image/jpeg;base64,';
   const dataBase64 = dataUrl.startsWith(prefix)
     ? dataUrl.slice(prefix.length)
@@ -151,9 +180,11 @@ async function waitForTabComplete(tabId: number, maxMs: number = 3000): Promise<
 }
 
 function isMutatingSettleAction(method: string, params: any): boolean {
-  if (method === 'act.click' || method === 'act.select') return true;
-  if (method === 'act.type' && Boolean(params.submit ?? params.press_enter)) return true;
-  if (method === 'act.press_key' && String(params.key || '').toLowerCase() === 'enter') return true;
+  if (method === 'act.click' || method === 'act.select' || method === 'act.set_checked' || method === 'act.fill_form') {
+    return true;
+  }
+  if (method === 'act.type' && Boolean(params?.submit ?? params?.press_enter)) return true;
+  if (method === 'act.press_key' && isActivationOrSubmitKey(params?.key)) return true;
   return false;
 }
 
@@ -205,23 +236,74 @@ async function executeAction(tabId: number, method: string, params: any): Promis
 
   await ensureInjected(tabId);
 
-  // Risk Gate evaluation for actions that modify or submit state
-  const isGatedAction = ['act.click', 'act.type', 'act.press_key', 'act.set_checked'].includes(method);
-  if (isGatedAction && params.ref) {
-    const targetInfo = await forwardToContent(tabId, 'inspect_target', { ref: params.ref });
-    const risk = await evaluateRisk(tabId, params.ref, method, targetInfo);
+  if (method === 'act.fill_form') {
+    if (!Array.isArray(params?.refs) || !Array.isArray(params?.values) || params.refs.length !== params.values.length) {
+      throw new BridgeError('invalid_argument', 'refs and values must be arrays of identical length');
+    }
+  }
 
+  let confirmedHighRisk = false;
+  const preTab = await chrome.tabs.get(tabId).catch(() => null);
+  const preUrl = preTab?.url || '';
+  const preTitle = preTab?.title || '';
+  let trustedHost = '';
+  let trustedOrigin = '';
+  if (preUrl) {
+    try {
+      const parsed = new URL(preUrl);
+      trustedHost = parsed.host || '';
+      trustedOrigin = parsed.origin || '';
+    } catch {}
+  }
+
+  // Centralized Risk Gate evaluation for all mutating/submitting operations
+  if (isMutatingAction(method)) {
+    const primaryRef =
+      typeof params?.ref === 'string' && params.ref.trim()
+        ? params.ref.trim()
+        : Array.isArray(params?.refs) && params.refs.length > 0
+          ? String(params.refs[0])
+          : undefined;
+    const targetKey =
+      typeof params?.ref === 'string' && params.ref.trim()
+        ? params.ref.trim()
+        : Array.isArray(params?.refs) && params.refs.length > 0
+          ? `fill:${params.refs.join(',')}`
+          : 'active_element';
+
+    const targetInfo = await forwardToContent(tabId, 'inspect_target', {
+      ref: params?.ref,
+      refs: params?.refs,
+      method,
+      key: params?.key,
+      submit: params?.submit,
+      press_enter: params?.press_enter,
+      _routeRef: primaryRef,
+    });
+    const authoritativeInfo = {
+      ...targetInfo,
+      host: trustedHost || targetInfo?.host || '',
+      origin: trustedOrigin || targetInfo?.origin || '',
+    };
+
+    const risk = await evaluateRisk(tabId, targetKey, method, authoritativeInfo, params);
     if (risk.level === 'high') {
-      const confirmToken = params.confirm_token;
-      const valid = await validateAndConsumeToken(confirmToken, tabId, params.ref, method);
+      const binding = {
+        sessionId: s.activeSessionId || '',
+        origin: authoritativeInfo.origin || '',
+        generation: typeof authoritativeInfo?.generation === 'number' ? authoritativeInfo.generation : undefined,
+        operationDigest: buildOperationDigest(method, params, authoritativeInfo),
+      };
+      const confirmToken = params?.confirm_token;
+      const valid = await validateAndConsumeToken(confirmToken, tabId, targetKey, method, binding);
       if (!valid) {
-        const pendingToken = await createConfirmationToken(tabId, params.ref, method);
+        const pendingToken = await createConfirmationToken(tabId, targetKey, method, binding);
         throw new BridgeError('confirmation_required', 'Action requires user confirmation', {
           data: {
             action: {
               level: 'high',
               reason: risk.reason,
-              ref: params.ref,
+              ref: targetKey,
               name: risk.name,
               host: risk.host,
               tool: method,
@@ -230,12 +312,10 @@ async function executeAction(tabId: number, method: string, params: any): Promis
           },
         });
       }
+      confirmedHighRisk = true;
     }
   }
 
-  const preTab = await chrome.tabs.get(tabId).catch(() => null);
-  const preUrl = preTab?.url || '';
-  const preTitle = preTab?.title || '';
   const shouldSettle = isMutatingSettleAction(method, params);
   const startTime = Date.now();
 
@@ -243,9 +323,17 @@ async function executeAction(tabId: number, method: string, params: any): Promis
   try {
     res = await forwardToContent(tabId, method, shouldSettle ? { ...params, defer_capture: true } : params);
   } catch (err: any) {
-    // If action triggered immediate full-page unload before response returned, recover gracefully
+    // If action triggered immediate full-page unload before response returned, inspect post-navigation state
     if (shouldSettle && (err?.code === 'content_script_error' || err?.code === 'content_script_timeout')) {
-      return await buildNavigationStateChange(tabId, preUrl, preTitle, Date.now() - startTime);
+      const navState = await buildNavigationStateChange(tabId, preUrl, preTitle, Date.now() - startTime);
+      if (confirmedHighRisk && !navState?.state_change?.navigated) {
+        throw new BridgeError(
+          'execution_uncertain',
+          'Confirmed high-risk action timed out or lost page context without clear navigation; refresh and verify state before taking further action.',
+          { data: { recoverable: false, uncertain_execution: true, after_url: navState?.state_change?.after?.url || preUrl } }
+        );
+      }
+      return navState;
     }
     throw err;
   }
@@ -256,12 +344,20 @@ async function executeAction(tabId: number, method: string, params: any): Promis
       return await forwardToContent(tabId, 'act.finish_diff', {});
     } catch (err: any) {
       if (err?.code === 'content_script_error' || err?.code === 'content_script_timeout') {
-        return await buildNavigationStateChange(
+        const navState = await buildNavigationStateChange(
           tabId,
           res.pre_url || preUrl,
           res.pre_title || preTitle,
           Date.now() - startTime
         );
+        if (confirmedHighRisk && !navState?.state_change?.navigated) {
+          throw new BridgeError(
+            'execution_uncertain',
+            'Confirmed high-risk action lost page context before confirmation of outcome; verify state before retrying.',
+            { data: { recoverable: false, uncertain_execution: true, after_url: navState?.state_change?.after?.url || preUrl } }
+          );
+        }
+        return navState;
       }
       throw err;
     }
@@ -272,9 +368,16 @@ async function executeAction(tabId: number, method: string, params: any): Promis
 
 function forwardToContent(tabId: number, method: string, params: any): Promise<any> {
   return new Promise((resolve, reject) => {
-    const ref = typeof params?.ref === 'string' ? params.ref : '';
-    const isSubframeRef = /^f\d+\./.test(ref);
-    const options = isSubframeRef ? undefined : { frameId: 0 };
+    const refCandidate =
+      typeof params?.ref === 'string' && params.ref
+        ? params.ref
+        : typeof params?._routeRef === 'string' && params._routeRef
+          ? params._routeRef
+          : Array.isArray(params?.refs) && params.refs.length > 0
+            ? String(params.refs[0])
+            : '';
+    const subframeMatch = /^f(\d+)\./.exec(refCandidate);
+    const options = subframeMatch ? { frameId: Number(subframeMatch[1]) } : { frameId: 0 };
     const cb = (response: any) => {
       if (chrome.runtime.lastError) {
         reject(new BridgeError('content_script_error', chrome.runtime.lastError.message));

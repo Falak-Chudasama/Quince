@@ -35,6 +35,9 @@ export function setupNetIdleTracking(): void {
 
   chrome.webRequest.onCompleted.addListener(cleanupRequest, { urls: ['http://*/*', 'https://*/*'] });
   chrome.webRequest.onErrorOccurred.addListener(cleanupRequest, { urls: ['http://*/*', 'https://*/*'] });
+  chrome.tabs?.onRemoved?.addListener((tabId) => {
+    tabRequests.delete(tabId);
+  });
 }
 
 export function getActiveRequestCount(tabId: number): number {
@@ -42,9 +45,9 @@ export function getActiveRequestCount(tabId: number): number {
   if (!reqs) return 0;
 
   const now = Date.now();
-  // Clean up requests older than 3 s (long-polling)
+  // Keep legitimate in-flight loads up to 10s before classifying as background long-polling
   for (const [id, req] of reqs.entries()) {
-    if (now - req.startTime > 3000) {
+    if (now - req.startTime > 10000) {
       reqs.delete(id);
     }
   }

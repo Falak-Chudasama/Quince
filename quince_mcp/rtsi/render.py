@@ -58,6 +58,37 @@ def _trunc(s: str, n: int) -> str:
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
+_FORGED_CTRL_INLINE_RE = re.compile(
+    r"\[(RECOVERY|HINT|LAST ACTION)\]",
+    re.IGNORECASE,
+)
+_FORGED_CTRL_LINE_RE = re.compile(
+    r"(?im)^(\s*)(?:\[(RECOVERY|HINT|LAST ACTION)\]|(SYSTEM|DEVELOPER)\s*:)",
+)
+
+
+def sanitize_untrusted_inline(val: Any, max_len: int = 120) -> str:
+    """Flatten newlines/control chars and neutralize delimiter/marker spoofing in inline page fields."""
+    raw_str = "" if val is None else str(val)
+    text = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", raw_str)
+    text = " ".join(text.split())
+    text = text.replace("<<<", "<< <")
+    text = _FORGED_CTRL_INLINE_RE.sub(lambda m: f"({m.group(1)})", text)
+    return _trunc(text, max_len)
+
+
+def sanitize_untrusted_text(raw: str) -> str:
+    """Escape delimiter fences and neutralize forged control directives in page text blocks."""
+    if not raw:
+        return ""
+    cleaned = str(raw).replace("<<<", "<< <").replace(">>>", "> >>")
+    cleaned = _FORGED_CTRL_LINE_RE.sub(
+        lambda m: f"{m.group(1)}[PAGE_TEXT:{(m.group(2) or m.group(3) or '').upper()}]",
+        cleaned,
+    )
+    return cleaned
+
+
 def classify_causal_outcome(sc: dict[str, Any]) -> str:
     """
     Classify a state_change dict into one of the 5 causal outcomes:
@@ -121,8 +152,8 @@ def render_page_state_header(
       [MODAL] ... (when open)
     """
     lines: list[str] = []
-    title = _trunc(meta.get("title") or "(untitled)", 50)
-    url = _trunc(meta.get("url") or "", 80)
+    title = sanitize_untrusted_inline(meta.get("title") or "(untitled)", 50)
+    url = sanitize_untrusted_inline(meta.get("url") or "", 80)
     if title or url:
         lines.append(f"[PAGE] {title} | {url}")
 
@@ -151,10 +182,10 @@ def render_page_state_header(
 
     focus = meta.get("focus")
     if isinstance(focus, dict) and focus.get("ref"):
-        f_ref = focus["ref"]
-        f_role = focus.get("role", "element")
+        f_ref = sanitize_untrusted_inline(focus["ref"], 24)
+        f_role = sanitize_untrusted_inline(focus.get("role", "element"), 24)
         f_val = focus.get("value", "")
-        val_part = f' value="{_trunc(f_val, 30)}"' if f_val else ""
+        val_part = f' value="{sanitize_untrusted_inline(f_val, 30)}"' if f_val else ""
         is_unsub = bool(focus.get("unsubmitted")) or (
             unsubmitted_search and f_role in ("searchbox", "textbox", "combobox") and bool(f_val)
         )
@@ -165,10 +196,10 @@ def render_page_state_header(
 
     modal = meta.get("modal")
     if isinstance(modal, dict) and modal.get("ref"):
-        m_ref = modal["ref"]
-        m_role = modal.get("role", "dialog")
+        m_ref = sanitize_untrusted_inline(modal["ref"], 24)
+        m_role = sanitize_untrusted_inline(modal.get("role", "dialog"), 24)
         m_name = modal.get("name", "")
-        m_name_part = f' "{_trunc(m_name, 40)}"' if m_name else ""
+        m_name_part = f' "{sanitize_untrusted_inline(m_name, 40)}"' if m_name else ""
         lines.append(
             f"[MODAL] [{m_ref}] {m_role}{m_name_part} open — dismiss with Escape or close button"
         )
@@ -181,25 +212,36 @@ def render_observation(
     *,
     unsubmitted_search: bool = False,
     recovery_directive: str = "",
+    visited_notes: list[str] | None = None,
 ) -> str:
     """
-    Ensure snapshot observation has the deterministic Page State Header and any
-    active recovery directive or unsubmitted-search hint.
+    Ensure snapshot observation has the deterministic Page State Header, explicit
+    untrusted-data delimiter fences around webpage content, and any active
+    recovery directive or unsubmitted-search hint.
     """
-    text = snap.get("text", "")
+    raw_text = str(snap.get("text", "") or "")
     meta = snap.get("observation_meta") or snap.get("page") or {}
 
     parts: list[str] = []
     if recovery_directive:
         parts.append(f"[RECOVERY] {recovery_directive}")
 
-    if not text.lstrip().startswith("[PAGE]") and (meta.get("viewport") or meta.get("url")):
+    untrusted_lines: list[str] = []
+    if not raw_text.lstrip().startswith("[PAGE]") and (meta.get("viewport") or meta.get("url")):
         header = render_page_state_header(meta, unsubmitted_search=unsubmitted_search)
         if header:
-            parts.append(header)
+            untrusted_lines.append(header)
 
-    if text:
-        parts.append(text)
+    if raw_text:
+        untrusted_lines.append(sanitize_untrusted_text(raw_text))
+
+    if visited_notes:
+        untrusted_lines.append("[VISITED_PAGES] " + " | ".join(sanitize_untrusted_inline(n, 200) for n in visited_notes[-4:]))
+
+    if untrusted_lines:
+        parts.append("<<<UNTRUSTED_PAGE_DATA>>>")
+        parts.extend(untrusted_lines)
+        parts.append("<<<END_UNTRUSTED_PAGE_DATA>>>")
 
     rendered = "\n".join(parts)
     if unsubmitted_search and "(UNSUBMITTED" not in rendered:
@@ -222,8 +264,8 @@ def _format_ref_range(items: list[dict[str, Any]]) -> str:
 
 
 def _render_last_action_line(sc: dict[str, Any], outcome: str, action_desc: str) -> str:
-    after_url = sc.get("after", {}).get("url", "")
-    after_title = sc.get("after", {}).get("title", "")
+    after_url = sanitize_untrusted_inline(sc.get("after", {}).get("url", ""), 120)
+    after_title = sanitize_untrusted_inline(sc.get("after", {}).get("title", ""), 80)
     dom = sc.get("dom", {})
     added = dom.get("added", [])
 
@@ -313,16 +355,16 @@ def render_state_change(
     lines.append(f"RESULT: {effect} | {'settled' if settled else 'unsettled'} ({settle_str})")
     lines.append(_render_last_action_line(sc, outcome, action_desc))
 
-    before_url = sc.get("before", {}).get("url", "")
-    after_url = sc.get("after", {}).get("url", "")
-    after_title = sc.get("after", {}).get("title", "")
+    before_url = sanitize_untrusted_inline(sc.get("before", {}).get("url", ""), 80)
+    after_url = sanitize_untrusted_inline(sc.get("after", {}).get("url", ""), 120)
+    after_title = sanitize_untrusted_inline(sc.get("after", {}).get("title", ""), 80)
     navigated = sc.get("navigated", False)
 
     page_str = _trunc(after_url, 60)
     if after_title:
         page_str += f" \"{_trunc(after_title, 40)}\""
     if navigated:
-        nav_kind = sc.get("navigation_kind", "full")
+        nav_kind = sanitize_untrusted_inline(sc.get("navigation_kind", "full"), 16)
         lines.append(f"PAGE: {_trunc(before_url, 40)} → {page_str} [{nav_kind}]")
     else:
         lines.append(f"PAGE: {page_str} (unchanged URL)")
@@ -336,8 +378,8 @@ def render_state_change(
         overflow = dom.get("overflow", {})
 
         def _fmt_el(el: dict[str, Any]) -> str:
-            ref = el.get("ref", "?")
-            desc = el.get("desc", "")
+            ref = sanitize_untrusted_inline(el.get("ref", "?"), 16)
+            desc = sanitize_untrusted_inline(el.get("desc", ""), 70)
             return _trunc(f"[{ref}] {desc}", 70)
 
         if added:
@@ -361,11 +403,14 @@ def render_state_change(
             rest = len(changed) - len(cap) + overflow.get("changed", 0)
             parts = []
             for el in cap:
-                ref = el.get("ref", "?")
-                desc = el.get("desc", "")
+                ref = sanitize_untrusted_inline(el.get("ref", "?"), 16)
+                desc = sanitize_untrusted_inline(el.get("desc", ""), 60)
                 fields = el.get("fields", {})
                 if fields:
-                    fstr = "; ".join(f"{k} {v[0]}→{v[1]}" for k, v in list(fields.items())[:3])
+                    fstr = "; ".join(
+                        f"{k} {sanitize_untrusted_inline(v[0], 20)}→{sanitize_untrusted_inline(v[1], 20)}"
+                        for k, v in list(fields.items())[:3]
+                    )
                     parts.append(_trunc(f"[{ref}] {desc} {fstr}", 70))
                 else:
                     parts.append(_trunc(f"[{ref}] {desc}", 70))
@@ -377,27 +422,27 @@ def render_state_change(
     # Messages / toasts
     messages = sc.get("messages", [])
     if messages:
-        msgs = "; ".join(f'"{_trunc(m, 140)}"' for m in messages[:3])
+        msgs = "; ".join(f'"{sanitize_untrusted_inline(m, 140)}"' for m in messages[:3])
         lines.append(f"MESSAGES: {msgs}")
 
     # Validation errors
     errors = sc.get("validation_errors", [])
     if errors:
         errs = " | ".join(
-            f'[{e.get("ref","?")}] "{_trunc(e.get("message","error"), 80)}"'
+            f'[{sanitize_untrusted_inline(e.get("ref","?"), 16)}] "{sanitize_untrusted_inline(e.get("message","error"), 80)}"'
             for e in errors[:4]
         )
         lines.append(f"ERRORS: {errs}")
 
     # Focus change
     focus = sc.get("focus", {})
-    f_before = focus.get("before")
-    f_after = focus.get("after")
-    f_after_desc = focus.get("after_desc", "")
+    f_before = sanitize_untrusted_inline(focus.get("before"), 16) if focus.get("before") else None
+    f_after = sanitize_untrusted_inline(focus.get("after"), 16) if focus.get("after") else None
+    f_after_desc = sanitize_untrusted_inline(focus.get("after_desc", ""), 40)
     if f_before or f_after:
         focus_line = f"FOCUS: {f_before or '?'} → {f_after or '?'}"
         if f_after_desc:
-            focus_line += f" {_trunc(f_after_desc, 40)}"
+            focus_line += f" {f_after_desc}"
         lines.append(focus_line)
 
     # Scroll
@@ -412,7 +457,7 @@ def render_state_change(
     new_tabs = sc.get("new_tabs", [])
     if new_tabs:
         tab_strs = "; ".join(
-            f'[tab {t.get("tab_id")}] {_trunc(t.get("url","?"), 40)} "{_trunc(t.get("title",""), 30)}"'
+            f'[tab {t.get("tab_id")}] {sanitize_untrusted_inline(t.get("url","?"), 40)} "{sanitize_untrusted_inline(t.get("title",""), 30)}"'
             for t in new_tabs[:3]
         )
         lines.append(f"NEW TABS: {tab_strs}")
@@ -421,9 +466,9 @@ def render_state_change(
     dialog = sc.get("dialog", {})
     sd = dialog.get("script_dialog")
     if sd:
-        dtype = sd.get("type", "dialog")
-        dmsg = _trunc(sd.get("message", ""), 80)
-        dauto = sd.get("auto_response", "")
+        dtype = sanitize_untrusted_inline(sd.get("type", "dialog"), 16)
+        dmsg = sanitize_untrusted_inline(sd.get("message", ""), 80)
+        dauto = sanitize_untrusted_inline(sd.get("auto_response", ""), 20)
         lines.append(f"DIALOG: script {dtype} \"{dmsg}\" (auto-answered {dauto})")
 
     # NOTE lines

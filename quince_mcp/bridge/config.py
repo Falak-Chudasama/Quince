@@ -81,7 +81,7 @@ class BridgeSettings:
     max_steps: int = 40
     max_duration_s: int = 900
     idle_timeout_s: int = 600
-    judge_policy: str = "always"
+    judge_policy: str = "adaptive"
     merge_compare_judge: bool = False
     risk_gate: str = "on"
     termination_ends_loop: bool = False
@@ -108,7 +108,7 @@ class BridgeSettings:
             max_steps=int(os.environ.get("RTSI_MAX_STEPS", "40")),
             max_duration_s=int(os.environ.get("RTSI_MAX_DURATION_S", "900")),
             idle_timeout_s=int(os.environ.get("RTSI_IDLE_TIMEOUT_S", "600")),
-            judge_policy=os.environ.get("RTSI_JUDGE_POLICY", "always").lower(),
+            judge_policy=os.environ.get("RTSI_JUDGE_POLICY", "adaptive").lower(),
             merge_compare_judge=os.environ.get("RTSI_MERGE_COMPARE_JUDGE", "false").lower() in ("true", "1", "yes"),
             risk_gate=os.environ.get("RTSI_RISK_GATE", "on").lower(),
             termination_ends_loop=os.environ.get("RTSI_TERMINATION_ENDS_LOOP", "false").lower() in ("true", "1", "yes"),

@@ -1,11 +1,17 @@
 import { BridgeError } from '../../shared/errors.js';
 import { contentState } from '../state.js';
-import { ensureInViewport } from '../visibility.js';
+import { ensureInViewport, isElementVisible } from '../visibility.js';
 
 export function executeHover(ref: string): void {
   const el = contentState.getElement(ref);
   if (!el) {
+    if (contentState.isStaleRef(ref)) {
+      throw new BridgeError('stale_ref', `Element with ref ${ref} became stale`);
+    }
     throw new BridgeError('not_found', `Element with ref ${ref} not found`);
+  }
+  if (!isElementVisible(el)) {
+    throw new BridgeError('not_visible', `Element with ref ${ref} is not visible`);
   }
 
   ensureInViewport(el);
@@ -27,7 +33,13 @@ export function executeHover(ref: string): void {
 export function executeSetChecked(ref: string, checked: boolean): void {
   const el = contentState.getElement(ref);
   if (!el || !(el instanceof HTMLInputElement) || (el.type !== 'checkbox' && el.type !== 'radio')) {
+    if (contentState.isStaleRef(ref)) {
+      throw new BridgeError('stale_ref', `Checkbox/radio with ref ${ref} became stale`);
+    }
     throw new BridgeError('not_found', `Checkbox or radio element with ref ${ref} not found`);
+  }
+  if (!isElementVisible(el)) {
+    throw new BridgeError('not_visible', `Checkbox or radio element with ref ${ref} is not visible`);
   }
 
   ensureInViewport(el);

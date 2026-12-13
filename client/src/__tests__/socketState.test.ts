@@ -228,4 +228,45 @@ describe('turnRuntimeReducer', () => {
     expect(state.rtsiActive).toBe(false)
     expect(state.rtsiSteps[0]?.status).toBe('completed')
   })
+
+  it('keeps phase as listening on started event for voice_to_voice turns and resets cleanly on final', () => {
+    let state = turnRuntimeReducer(INITIAL_TURN_STATE, {
+      type: 'begin_turn',
+      conversationId: 'chat_voice',
+      assistantMessageId: 'msg_v1',
+      mode: 'voice',
+    })
+    expect(state.phase).toBe('listening')
+
+    // Backend emits top-level mode and data wrapper on started
+    state = turnRuntimeReducer(state, {
+      type: 'ws_event',
+      event: {
+        type: 'started',
+        mode: 'voice_to_voice',
+        data: { mode: 'voice_to_voice', stream: true, sample_rate: 16000 },
+      },
+    })
+    expect(state.phase).toBe('listening')
+
+    // Legacy started payload without mode still preserves listening while voice turn records
+    state = turnRuntimeReducer(state, {
+      type: 'ws_event',
+      event: { type: 'started' },
+    })
+    expect(state.phase).toBe('listening')
+
+    // Stop transitions through transcribing and empty audio final resets cleanly
+    state = turnRuntimeReducer(state, {
+      type: 'ws_event',
+      event: { type: 'stt.started' },
+    })
+    expect(state.phase).toBe('transcribing')
+
+    state = turnRuntimeReducer(state, {
+      type: 'ws_event',
+      event: { type: 'final' },
+    })
+    expect(state.phase).toBe('idle')
+  })
 })

@@ -2,7 +2,7 @@ import { bridgeClient } from './bridge.js';
 import { ensureKeepAliveAlarm, KEEPALIVE_ALARM_NAME } from './keepalive.js';
 import { log } from './logger.js';
 import { setupNetIdleTracking } from './net-idle.js';
-import { abortSession } from './session.js';
+import { abortSession, setPaused } from './session.js';
 
 log('info', 'sw', 'Quince background service worker starting up...');
 
@@ -26,7 +26,7 @@ chrome.runtime.onStartup.addListener(() => {
   void bridgeClient.connect();
 });
 
-// Popup & internal status queries
+// Popup, overlay, & internal status/control handlers
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'get_status') {
     sendResponse(bridgeClient.getStatus());
@@ -36,6 +36,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     void bridgeClient.connect();
     sendResponse({ ok: true });
     return false;
+  }
+  if (msg?.type === 'abort') {
+    log('warn', 'sw', 'Abort triggered from page overlay control');
+    void abortSession('overlay_abort').then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (msg?.type === 'set_paused') {
+    void setPaused(Boolean(msg.paused)).then(() => sendResponse({ ok: true }));
+    return true;
   }
 });
 

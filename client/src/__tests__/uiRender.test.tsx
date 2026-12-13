@@ -243,4 +243,41 @@ describe('Quince UI component smoke tests', () => {
     expect(onUpdateSettings).toHaveBeenCalledWith({ cloud: true })
     unmount()
   })
+
+  it('shows @memory and @note suggestion pills on leading @ but ignores emails', () => {
+    const { container, unmount } = mount(
+      React.createElement(ComposerDock, {
+        turnPhase: 'idle',
+        isRecording: false,
+        micLevel: 0,
+        transcriptPreview: '',
+        settings: DEFAULT_SETTINGS,
+        onUpdateSettings: vi.fn(),
+        onSendText: vi.fn(),
+        onStartVoice: vi.fn(),
+        onStopVoice: vi.fn(),
+        onCancelTurn: vi.fn(),
+      }),
+    )
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement
+    const setTextareaValue = (val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+      act(() => {
+        setter?.call(textarea, val)
+        textarea.selectionStart = val.length
+        textarea.dispatchEvent(new Event('input', { bubbles: true }))
+        textarea.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+    }
+
+    setTextareaValue('remember @m')
+    const listbox = container.querySelector('[role="listbox"][aria-label="Directive suggestions"]')
+    expect(listbox).not.toBeNull()
+    expect(listbox?.textContent).toContain('@memory')
+
+    setTextareaValue('email falak@gmail')
+    expect(container.querySelector('[role="listbox"][aria-label="Directive suggestions"]')).toBeNull()
+    unmount()
+  })
 })

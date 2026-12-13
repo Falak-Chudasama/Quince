@@ -8,6 +8,7 @@ NEVER writes to stdout.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import secrets
@@ -39,6 +40,11 @@ from quince_mcp.rtsi.states import (
     allowed_tools,
     get_tool_class,
 )
+from quince_mcp.rtsi.verification import (
+    classify_termination_outcome,
+    validate_browser_url,
+    verify_task_completion,
+)
 from quince_mcp.tools.util import reset_summary, terminate_summary
 from quince_mcp.utils.logging_setup import get_logger
 from quince_mcp.utils.message import build_message
@@ -56,6 +62,11 @@ class RtsiMachine:
         self._bridge = bridge
         self._settings = settings
         self._sessions = SessionManager()
+
+    def has_active_session(self) -> bool:
+        """Return True while an RTSI session is active (non-ENDED)."""
+        sess = self._sessions.get_or_none()
+        return sess is not None and sess.state != State.ENDED
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -153,12 +164,18 @@ class RtsiMachine:
         if old_session is not None:
             await self._end_session(old_session, "superseded")
 
+        interrupted_prev = self._sessions.pop_interrupted_checkpoint()
         session = self._sessions.begin()
         if arguments:
-            session.goal = str(
-                arguments.get("goal") or arguments.get("task") or arguments.get("query") or ""
-            ).strip()
-        logger.info("RTSI session %s started", session.id)
+            if arguments.get("task_id"):
+                session.task_id = str(arguments["task_id"]).strip()[:48]
+            if arguments.get("trace_id"):
+                session.trace_id = str(arguments["trace_id"]).strip()[:48]
+            session.set_goal(
+                str(arguments.get("goal") or arguments.get("task") or arguments.get("query") or "")
+            )
+        session.record_trace_event("session_started", task_id=session.task_id, trace_id=session.trace_id)
+        logger.info("RTSI session %s [trace=%s] started", session.id, session.trace_id)
 
         # Signal extension.
         try:
@@ -179,10 +196,20 @@ class RtsiMachine:
 
         result = {
             "session_id": session.id,
+            "task_id": session.task_id,
+            "trace_id": session.trace_id,
             "tabs": tabs,
             "extension_version": ext_version,
             "hint": "Open a site, or use-current-tab if the user says 'this page'.",
         }
+        if interrupted_prev is not None:
+            result["interrupted_previous_session"] = {
+                "session_id": interrupted_prev.get("session_id"),
+                "goal": interrupted_prev.get("goal"),
+                "step": interrupted_prev.get("step"),
+                "status": "interrupted",
+                "url_checkpoints": interrupted_prev.get("url_checkpoints", []),
+            }
 
         extra = {
             "rtsi": self._rtsi_meta(session),
@@ -260,6 +287,7 @@ class RtsiMachine:
         if tool_id != "root--browser--record-comparison":
             return self._out_of_state(session, tool_id)
 
+        session.internal_transitions += 1
         comparison = str(arguments.get("comparison", "")).strip()[:280]
 
         # Record into history.
@@ -272,6 +300,17 @@ class RtsiMachine:
         session.add_history(action_desc, summary_line, comparison, effect)
         logger.info("RTSI %s COMPARE recorded", session.id)
 
+        # Merged COMPARE+JUDGE path when explicitly enabled and caller supplied next_decision
+        if self._settings.merge_compare_judge and arguments.get("next_decision"):
+            decision = str(arguments.get("next_decision")).strip()
+            if decision == "continue":
+                return await self._do_continue(session)
+            if decision in ("successful-termination", "unsuccessful-termination"):
+                term_id = f"root--browser--{decision}"
+                key = "result_summary" if decision == "successful-termination" else "reason"
+                term_args = {key: str(arguments.get("decision_summary") or comparison)[:300]}
+                return await self._do_termination(session, term_id, term_args)
+
         # Transition to JUDGE.
         session.state = State.JUDGE
         judge_children = self._build_children_for_state(session)
@@ -281,7 +320,7 @@ class RtsiMachine:
             else "Comparison recorded. Now judge: continue, terminate, or ask the user."
         )
 
-        sc_text = self._render_sc(sc, action_desc)
+        sc_text = self._render_sc(sc, action_desc, session.ref_desc)
         result = {
             "state_change_text": sc_text,
             "comparison_history": render_history(session.history),
@@ -342,12 +381,29 @@ class RtsiMachine:
 
         # Check pending expiry.
         if time.time() > session.pending.expires_at:
+            expired_pending = session.pending
             session.pending = None
             session.state = State.DECIDE
             session.exits_open = True
+            if expired_pending.kind == "question":
+                return build_message(
+                    message="Question timed out without user answer.",
+                    result={"user_answer": None, "timed_out": True, "note": "User did not answer in time; try another approach or report blocked."},
+                    children=self._build_children_for_state(session),
+                    was_category_call=True, terminate=False, success=True,
+                    extra={"rtsi": self._rtsi_meta(session)},
+                )
+            session.declined_count += 1
+            lock_key = self._action_signature(
+                expired_pending.tool_id,
+                expired_pending.arguments,
+                session.current_state_fingerprint,
+                session.observation_generation or 0,
+            )
+            session.irreversible_locks.add(lock_key)
             return build_message(
                 message="Confirmation expired; treating as no.",
-                result={"user_declined": True, "note": "Confirmation timed out; treated as no."},
+                result={"user_declined": True, "note": "Confirmation timed out; treated as no. Do not automatically retry."},
                 children=self._build_children_for_state(session),
                 was_category_call=True, terminate=False, success=True,
                 extra={"rtsi": self._rtsi_meta(session)},
@@ -370,18 +426,24 @@ class RtsiMachine:
         answer: str,
     ) -> dict[str, Any]:
         if polarity == "yes":
-            # Re-send the action with confirm_token.
+            # Re-send the action once with single-use confirm_token.
             session.pending = None
             args = dict(pending.arguments)
             args["confirm_token"] = pending.token
-            # Re-execute the action.
-            return await self._do_act_execute(session, pending.tool_id, args)
+            return await self._do_act_execute(session, pending.tool_id, args, confirmed_retry=True)
 
         if polarity == "no":
             session.pending = None
             session.state = State.DECIDE
             session.exits_open = True
-            action_desc = pending.arguments.get("ref", "action")
+            session.declined_count += 1
+            lock_key = self._action_signature(
+                pending.tool_id,
+                pending.arguments,
+                session.current_state_fingerprint,
+                session.observation_generation or 0,
+            )
+            session.irreversible_locks.add(lock_key)
             session.add_history(
                 f"declined: {pending.tool_id}",
                 "User declined the action.",
@@ -486,7 +548,21 @@ class RtsiMachine:
         if method is None:
             return self._out_of_state(session, tool_id)
 
+        session.internal_transitions += 1
         params = self._translate_args(tool_id, arguments)
+        if tool_id == "root--browser--open-tab":
+            ok_url, url_err = validate_browser_url(params.get("url", ""))
+            if not ok_url:
+                if not from_entry:
+                    session.state = State.DECIDE
+                    session.exits_open = True
+                return build_message(
+                    message=f"Tab URL rejected: {url_err}",
+                    result={"ok": False, "error": "blocked_url_scheme", "message": url_err, "recoverable": True},
+                    children=self._build_children_for_state(session),
+                    was_category_call=True, terminate=False, success=False,
+                    extra={"rtsi": self._rtsi_meta(session), "recoverable": True},
+                )
         speak = get_speak_line(tool_id, arguments)
 
         try:
@@ -521,7 +597,11 @@ class RtsiMachine:
         session.consecutive_read_count = 0
         session.stall_level = 0
         if isinstance(tab_result.get("url"), str):
-            session.record_url_checkpoint(tab_result["url"])
+            tab_url = tab_result["url"]
+            session.record_url_checkpoint(tab_url)
+            if not tab_url.startswith(("about:", "chrome:")):
+                session.tab_navigated = True
+                session.record_observation(url=tab_url, title=str(tab_result.get("title") or ""))
 
         # Deliver fresh observation.
         obs = await self._get_observation(session) if session.tab_id else None
@@ -554,15 +634,37 @@ class RtsiMachine:
             return self._no_tab_error(session)
 
         session.consecutive_read_count += 1
+        session.internal_transitions += 1
         session.state = State.DECIDE
         session.exits_open = True
 
         if session.consecutive_read_count >= 3:
             session.stall_level = max(session.stall_level, 1)
             session.recovery_directive = (
-                "Multiple consecutive READ steps without acting. Act on an element, "
-                "scroll, press Escape, navigate back, or ask the user with cross-question."
+                "Multiple consecutive READ steps without acting. Use the information you already read to click, "
+                "navigate, scroll, call cross-question, or finish with successful-termination / unsuccessful-termination."
             )
+            if session.consecutive_read_count >= 4 and tool_id != "root--browser--take-screenshot":
+                obs = await self._get_observation(session)
+                err_res: dict[str, Any] = {
+                    "ok": False,
+                    "error": "repeated_read",
+                    "recoverable": True,
+                    "message": session.recovery_directive,
+                    "observation_id": session.observation_id,
+                }
+                if obs is not None:
+                    err_res["observation"] = obs
+                extra_rr: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "recoverable": True}
+                if obs is not None:
+                    extra_rr["replaces"] = "observation"
+                return build_message(
+                    message=session.recovery_directive,
+                    result=err_res,
+                    children=self._build_children_for_state(session),
+                    was_category_call=True, terminate=False, success=False,
+                    extra=extra_rr,
+                )
 
         if tool_id == "root--browser--take-screenshot":
             shot = await self._capture_screenshot(session)
@@ -602,18 +704,29 @@ class RtsiMachine:
             return self._bridge_error(session, exc)
 
         result: dict[str, Any] = {**read_result}
+        session.read_actions += 1
 
         # refresh-page delivers a new observation.
         if tool_id == "root--browser--refresh-page":
+            snap_meta = read_result.get("observation_meta") or read_result.get("page") or {}
+            snap_url = str(snap_meta.get("url") or "")
             text = render_observation(
                 read_result,
                 unsubmitted_search=session.unsubmitted_search,
                 recovery_directive=session.recovery_directive,
+                visited_notes=session.visited_page_notes(current_url=snap_url),
             )
             session.ref_desc = parse_snapshot_refs(text)
             session.observation_generation = read_result.get("generation")
             session.observation_id += 1
             session.current_state_fingerprint = self._compute_fingerprint(session, snap=read_result)
+            if snap_url:
+                session.record_url_checkpoint(snap_url)
+            session.record_observation(
+                url=snap_url,
+                title=str(snap_meta.get("title") or ""),
+                text=str(read_result.get("text") or ""),
+            )
             result["observation"] = text
             result["observation_id"] = session.observation_id
             extra: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "replaces": "observation"}
@@ -629,11 +742,20 @@ class RtsiMachine:
                     f"{c.get('above_viewport', 0)} above viewport, "
                     f"{c.get('below_viewport', 0)} below viewport"
                 )
+            read_excerpt = str(read_result.get("text") or result.get("summary") or "")
+            if read_excerpt:
+                cur_u = session.url_checkpoints[-1] if session.url_checkpoints else ""
+                session.record_observation(url=cur_u, text=read_excerpt)
+            if session.consecutive_read_count >= 2:
+                result["directive"] = (
+                    session.recovery_directive
+                    or "Page text read cleanly. Do not repeat read-text; choose the next action or terminate with your answer."
+                )
             extra = {"rtsi": self._rtsi_meta(session)}
             self._attach_pending_screenshot(session, extra)
 
         return build_message(
-            message="Read complete.",
+            message=result.get("directive") or "Read complete.",
             result=result,
             children=self._build_children_for_state(session),
             was_category_call=True, terminate=False, success=True,
@@ -650,13 +772,39 @@ class RtsiMachine:
         # Check step cap.
         if session.step >= self._settings.max_steps:
             await self._end_session(session, "step_limit")
-            return self._step_limit_response()
+            return self._step_limit_response(session)
 
-        # Stall / repeat-action breaker: temporarily block repeating an identical
-        # dead (tool_name, target_ref) against an unchanged state fingerprint.
+        # Prevent re-execution of previously declined/expired/uncertain irreversible actions.
         target_ref = str(arguments.get("ref") or arguments.get("container_ref") or "")
         fp = session.current_state_fingerprint
         sig = self._action_signature(tool_id, arguments, fp, session.observation_generation or 0)
+        if sig in session.irreversible_locks:
+            obs = await self._get_observation(session)
+            msg = "This sensitive action was previously declined, expired, or has uncertain execution status. Inspect the page instead of retrying it."
+            result_lock: dict[str, Any] = {
+                "ok": False,
+                "error": "irreversible_action_locked",
+                "recoverable": False,
+                "message": msg,
+                "observation_id": session.observation_id,
+            }
+            if obs is not None:
+                result_lock["observation"] = obs
+            extra_lock: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "recoverable": False}
+            if obs is not None:
+                extra_lock["replaces"] = "observation"
+            return build_message(
+                message=msg,
+                result=result_lock,
+                children=self._build_children_for_state(session),
+                was_category_call=True,
+                terminate=False,
+                success=False,
+                extra=extra_lock,
+            )
+
+        # Stall / repeat-action breaker: temporarily block repeating an identical
+        # dead (tool_name, target_ref) against an unchanged state fingerprint.
         if (tool_id, target_ref, fp) in session.blocked_dead_actions:
             count = session.repeat_counter.get(sig, 1) + 1
             session.repeat_counter[sig] = count
@@ -698,7 +846,12 @@ class RtsiMachine:
         return await self._do_act_execute(session, tool_id, arguments)
 
     async def _do_act_execute(
-        self, session: RtsiSession, tool_id: str, arguments: dict[str, Any]
+        self,
+        session: RtsiSession,
+        tool_id: str,
+        arguments: dict[str, Any],
+        *,
+        confirmed_retry: bool = False,
     ) -> dict[str, Any]:
         """Execute an ACT tool and route through Compare/Judge or adaptive."""
         method_map = {
@@ -719,6 +872,19 @@ class RtsiMachine:
 
         params = {"tab_id": session.tab_id}
         params.update(self._translate_args(tool_id, arguments))
+        if method == "tabs.navigate" and params.get("action") == "goto":
+            ok_url, url_err = validate_browser_url(params.get("url", ""))
+            if not ok_url:
+                session.state = State.DECIDE
+                session.exits_open = True
+                return build_message(
+                    message=f"Navigation URL rejected: {url_err}",
+                    result={"ok": False, "error": "blocked_url_scheme", "message": url_err, "recoverable": True},
+                    children=self._build_children_for_state(session),
+                    was_category_call=True, terminate=False, success=False,
+                    extra={"rtsi": self._rtsi_meta(session), "recoverable": True},
+                )
+
         if session.observation_generation is not None and "expected_generation" not in params:
             params["expected_generation"] = session.observation_generation
 
@@ -728,7 +894,9 @@ class RtsiMachine:
         elif method in ("tabs.navigate", "tabs.open"):
             timeout = 25.0
 
-        session.step += 1
+        if not confirmed_retry:
+            session.step += 1
+        session.internal_transitions += 1
 
         # Build action desc for history.
         ref = arguments.get("ref", "")
@@ -737,14 +905,44 @@ class RtsiMachine:
         pre_fp = session.current_state_fingerprint
 
         try:
-            act_result = await self._bridge.call(method, params, timeout=timeout)
+            act_result = await self._bridge.call(method, {**params, "_trace_id": session.trace_id}, timeout=timeout)
+            session.paused = False
+        except asyncio.CancelledError:
+            session.record_trace_event("cancelled", tool_id=tool_id)
+            await self._end_session(session, "cancelled")
+            raise
         except BridgeError as exc:
+            session.record_trace_event("bridge_error", tool_id=tool_id, code=exc.code, message=exc.bridge_message)
+            if exc.code == "paused_by_user":
+                session.paused = True
+                self._sessions.save_checkpoint(session)
+                session.state = State.DECIDE
+                session.exits_open = True
+                return build_message(
+                    message="Browser automation paused by the user. Resume in the extension and retry or stop.",
+                    result={
+                        "ok": False,
+                        "error": "paused_by_user",
+                        "paused": True,
+                        "recoverable": True,
+                        "message": exc.bridge_message,
+                    },
+                    children=self._build_children_for_state(session),
+                    was_category_call=True, terminate=False, success=False,
+                    extra={"rtsi": self._rtsi_meta(session), "recoverable": True},
+                )
+
             session.failure_streak += 1
             if exc.code == "confirmation_required":
                 return await self._handle_confirmation_required(session, tool_id, arguments, exc)
 
-            recoverable = exc.code not in ("extension_not_connected", "session_expired", "session_ended")
-            # Error recovery: fresh observation for stale_ref / not_found / covered_by / not_visible.
+            if exc.code == "execution_uncertain" or exc.data.get("recoverable") is False:
+                lock_sig = self._action_signature(tool_id, arguments, pre_fp, session.observation_generation or 0)
+                session.irreversible_locks.add(lock_sig)
+                recoverable = False
+            else:
+                recoverable = exc.code not in ("extension_not_connected", "session_expired", "session_ended")
+            # Error recovery: fresh observation for stale_ref / not_found / covered_by / not_visible / uncertain.
             result: dict[str, Any] = {
                 "ok": False,
                 "error": exc.code,
@@ -753,7 +951,7 @@ class RtsiMachine:
                 "hint": exc.data.get("hint", ""),
                 "data": exc.data,
             }
-            if exc.code in ("stale_ref", "not_found", "not_visible", "covered_by", "content_script_timeout"):
+            if exc.code in ("stale_ref", "not_found", "not_visible", "covered_by", "content_script_timeout", "execution_uncertain"):
                 obs = await self._get_observation(session)
                 if obs:
                     result["observation"] = obs
@@ -762,7 +960,7 @@ class RtsiMachine:
             # Check failure streak.
             if session.failure_streak >= 5:
                 await self._end_session(session, "failure_limit")
-                return self._failure_limit_response()
+                return self._failure_limit_response(session)
 
             session.state = State.DECIDE
             session.exits_open = True
@@ -783,6 +981,9 @@ class RtsiMachine:
         causal_outcome = classify_causal_outcome(sc)
         sc["causal_outcome"] = causal_outcome
 
+        if causal_outcome in ("NAVIGATED", "DOM_UPDATED", "VALUE_CHANGED", "SCROLLED") or method == "tabs.navigate":
+            session.successful_mutations += 1
+
         target_ref = str(arguments.get("ref") or arguments.get("container_ref") or "")
         target_role = (
             (sc.get("target") or {}).get("role")
@@ -793,14 +994,29 @@ class RtsiMachine:
         session.last_causal_outcome = causal_outcome
         session.last_target_role = target_role
 
-        # Track unsubmitted search/input edits for anti-premature-exit guard.
-        if causal_outcome == "VALUE_CHANGED" and tool_id == "root--browser--type-text":
-            session.unsubmitted_search = True
-            session.premature_exit_rejected = False
-        elif causal_outcome == "NAVIGATED":
+        # Track unsubmitted search/input edits and explicit submissions accurately.
+        is_enter_submit = (
+            tool_id == "root--browser--press-key"
+            and "enter" in str(params.get("key", "")).lower()
+        )
+        is_type_submit = (
+            tool_id == "root--browser--type-text"
+            and bool(params.get("submit"))
+        )
+        wants_no_submit = any(
+            phrase in (session.goal or "").lower()
+            for phrase in ("without submitting", "do not submit", "don't submit", "no submit")
+        )
+        if causal_outcome == "NAVIGATED" or is_type_submit or is_enter_submit:
+            session.search_submitted = True
             session.unsubmitted_search = False
             session.premature_exit_rejected = False
-        elif causal_outcome == "DOM_UPDATED" and not sc.get("autocomplete_appeared"):
+            if causal_outcome == "NAVIGATED":
+                session.tab_navigated = True
+        elif causal_outcome == "VALUE_CHANGED" and tool_id == "root--browser--type-text" and not wants_no_submit:
+            session.unsubmitted_search = True
+            session.premature_exit_rejected = False
+        elif causal_outcome == "DOM_UPDATED" and not sc.get("autocomplete_appeared") and bool((sc.get("dom") or {}).get("added")):
             session.unsubmitted_search = False
             session.premature_exit_rejected = False
 
@@ -812,15 +1028,23 @@ class RtsiMachine:
         new_fp = self._compute_fingerprint(session, sc=sc)
         session.consecutive_read_count = 0
         after_url = (sc.get("after") or {}).get("url")
+        after_title = (sc.get("after") or {}).get("title") or ""
         if after_url:
             session.record_url_checkpoint(str(after_url))
-        session.record_rolling_action(tool_id, target_ref, causal_outcome, pre_fp)
+            session.record_observation(url=str(after_url), title=str(after_title))
+        rolling_target = (
+            f"scroll:{str(params.get('direction', '')).lower()}"
+            if tool_id == "root--browser--scroll"
+            else target_ref
+        )
+        session.record_rolling_action(tool_id, rolling_target, causal_outcome, pre_fp)
 
-        # Stall / oscillation / progressive escalation guard.
+        # Stall / oscillation / scroll-loop / progressive escalation guard.
         sig = self._action_signature(tool_id, arguments, pre_fp, session.observation_generation or 0)
         no_effect_streak = session.consecutive_no_effect_count()
+        scroll_streak = session.consecutive_scroll_count()
         oscillating = session.is_oscillating()
-        is_stalled_step = causal_outcome == "NO_EFFECT" or sc.get("no_visible_change") or oscillating
+        is_stalled_step = causal_outcome == "NO_EFFECT" or sc.get("no_visible_change") or oscillating or scroll_streak >= 4
 
         if is_stalled_step:
             if causal_outcome == "NO_EFFECT" or sc.get("no_visible_change"):
@@ -830,9 +1054,20 @@ class RtsiMachine:
                 session.blocked_dead_actions.add((tool_id, target_ref, new_fp))
                 if count >= 5 or no_effect_streak >= 5:
                     await self._end_session(session, "repeat_limit")
-                    return self._repeat_limit_response()
+                    return self._repeat_limit_response(session)
 
-            if no_effect_streak >= 3 or (oscillating and no_effect_streak >= 1):
+            if scroll_streak >= 4 and not oscillating and no_effect_streak == 0:
+                session.stall_level = max(session.stall_level, 2)
+                directive = (
+                    f"{scroll_streak} consecutive scroll actions without reading or clicking a result. "
+                    "Stop scrolling — use find-in-page, read-text, click a visible link, or navigate/terminate."
+                )
+                session.recovery_directive = directive
+                sc["loop_warning"] = directive
+                sc["recovery_directive"] = directive
+                if session.pending_screenshot is None:
+                    session.pending_screenshot = await self._capture_screenshot(session)
+            elif no_effect_streak >= 3 or (oscillating and (no_effect_streak >= 1 or scroll_streak >= 3)):
                 session.stall_level = 2
                 prev_checkpoint = session.url_checkpoints[-2] if len(session.url_checkpoints) >= 2 else ""
                 back_hint = f" or navigate(action='back') toward {prev_checkpoint}" if prev_checkpoint else ""
@@ -863,7 +1098,7 @@ class RtsiMachine:
 
         session.current_state_fingerprint = new_fp
 
-        # Record action.
+        # Record action & trace event + persist checkpoint.
         session.last_action = ActionRecord(
             tool_id=tool_id,
             args=arguments,
@@ -871,9 +1106,16 @@ class RtsiMachine:
             signature=sig,
         )
         session.last_state_change = sc
+        session.record_trace_event(
+            "act_complete",
+            tool_id=tool_id,
+            causal_outcome=causal_outcome,
+            url=str(after_url or ""),
+        )
+        self._sessions.save_checkpoint(session)
 
         # Policy routing.
-        sc_text = self._render_sc(sc, action_desc)
+        sc_text = self._render_sc(sc, action_desc, session.ref_desc)
         policy = self._settings.judge_policy
 
         go_adaptive = False
@@ -902,11 +1144,11 @@ class RtsiMachine:
                 extra=extra_adaptive,
             )
 
+        nav_obs: str | None = None
         if sc.get("navigated"):
-            await self._get_observation(session)
+            nav_obs = await self._get_observation(session)
 
-        # MERGE_COMPARE_JUDGE mode not fully implemented in this version;
-        # always go to COMPARE -> JUDGE.
+        # Go to COMPARE -> JUDGE (or merged 1-step COMPARE+JUDGE when enabled via optional args).
         session.state = State.COMPARE
 
         compare_children = self._build_children_for_state(session)
@@ -915,6 +1157,9 @@ class RtsiMachine:
             "action": action_desc,
             "instruction": "Write one short comparison of what changed (or that nothing changed).",
         }
+        if nav_obs is not None:
+            result["observation"] = nav_obs
+            result["observation_id"] = session.observation_id
         return build_message(
             message="Action done. Compare what changed.",
             result=result,
@@ -945,82 +1190,132 @@ class RtsiMachine:
     async def _do_termination(
         self, session: RtsiSession, tool_id: str, arguments: dict[str, Any]
     ) -> dict[str, Any]:
-        """Handle successful-termination or unsuccessful-termination."""
+        """Handle successful-termination or unsuccessful-termination with genuine verification."""
         is_success = tool_id == "root--browser--successful-termination"
         summary_key = "result_summary" if is_success else "reason"
         summary = str(arguments.get(summary_key, "")).strip()[:300]
 
-        # Anti-Premature-Exit Guard: reject premature successful-termination once
-        # when a search/input field was edited (VALUE_CHANGED) without submitting or seeing results.
-        if is_success and session.unsubmitted_search and not session.premature_exit_rejected:
-            goal_text = " ".join([
-                session.goal,
-                summary,
-                session.last_action.ref_desc if session.last_action else "",
-            ]).lower()
-            is_search_intent = (
-                any(kw in goal_text for kw in ("search", "find", "look up", "lookup", "check", "results", "query"))
-                or session.last_target_role == "searchbox"
-                or not session.goal
-            )
-            if is_search_intent:
+        # Fast-path premature exit check before fetching final snapshot (preserves single-call mock trajectories)
+        if is_success and session.unsubmitted_search:
+            pre_report = verify_task_completion(session, summary, "", "", "")
+            if not pre_report.passed and pre_report.error_code == "premature_exit_blocked":
                 session.premature_exit_rejected = True
+                session.verification_rejections += 1
                 session.state = State.DECIDE
                 session.exits_open = True
                 obs = await self._get_observation(session)
-                corrective = (
-                    "You typed into the search field but haven't submitted it or seen results yet. "
-                    "Call key('Enter') or click the submit button."
-                )
-                result: dict[str, Any] = {
+                result_pre: dict[str, Any] = {
                     "ok": False,
                     "error": "premature_exit_blocked",
                     "recoverable": True,
-                    "message": corrective,
+                    "message": pre_report.reason,
                     "observation_id": session.observation_id,
+                    "verification": pre_report.to_dict(),
                 }
                 if obs is not None:
-                    result["observation"] = obs
-                extra: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "recoverable": True}
+                    result_pre["observation"] = obs
+                extra_pre: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "recoverable": True}
                 if obs is not None:
-                    extra["replaces"] = "observation"
+                    extra_pre["replaces"] = "observation"
                 return build_message(
-                    message=corrective,
-                    result=result,
+                    message=pre_report.reason,
+                    result=result_pre,
                     children=self._build_children_for_state(session),
                     was_category_call=True,
                     terminate=False,
                     success=False,
-                    extra=extra,
+                    extra=extra_pre,
                 )
 
-        outcome_status = "success" if is_success else "failed"
-
-        # Get final page info.
+        # Fetch fresh page observation to verify final state and capture supporting evidence
         final_url = ""
         final_title = ""
+        final_text = ""
+        fresh_snap: dict[str, Any] | None = None
         if session.tab_id is not None:
             try:
-                snap = await self._bridge.call(
+                fresh_snap = await self._bridge.call(
                     "page.snapshot",
-                    {"tab_id": session.tab_id, "scope": "viewport", "max_chars": 500},
+                    {"tab_id": session.tab_id, "scope": "viewport", "max_chars": 2500},
                     timeout=5.0,
                 )
-                meta = snap.get("observation_meta", {})
-                final_url = meta.get("url", "")
-                final_title = meta.get("title", "")
-            except Exception:
-                pass
+                meta = fresh_snap.get("observation_meta") or fresh_snap.get("page") or {}
+                final_url = str(meta.get("url") or "")
+                final_title = str(meta.get("title") or "")
+                final_text = str(fresh_snap.get("text") or "")
+                session.record_observation(url=final_url, title=final_title, text=final_text)
+            except Exception as exc:
+                logger.debug("Final verification snapshot failed: %s", exc)
+
+        if is_success:
+            report = verify_task_completion(session, summary, final_url, final_title, final_text)
+            if not report.passed:
+                session.verification_rejections += 1
+                if session.verification_rejections <= 2 and session.step < self._settings.max_steps:
+                    session.state = State.DECIDE
+                    session.exits_open = True
+                    obs_text = (
+                        render_observation(
+                            fresh_snap,
+                            unsubmitted_search=session.unsubmitted_search,
+                            recovery_directive=report.reason,
+                        )
+                        if fresh_snap is not None
+                        else None
+                    )
+                    if obs_text is not None:
+                        session.ref_desc = parse_snapshot_refs(obs_text)
+                        session.observation_id += 1
+                    result_rej: dict[str, Any] = {
+                        "ok": False,
+                        "error": report.error_code or "verification_failed",
+                        "recoverable": True,
+                        "message": report.reason,
+                        "observation_id": session.observation_id,
+                        "verification": report.to_dict(),
+                    }
+                    if obs_text is not None:
+                        result_rej["observation"] = obs_text
+                    extra_rej: dict[str, Any] = {"rtsi": self._rtsi_meta(session), "recoverable": True}
+                    if obs_text is not None:
+                        extra_rej["replaces"] = "observation"
+                    return build_message(
+                        message=report.reason,
+                        result=result_rej,
+                        children=self._build_children_for_state(session),
+                        was_category_call=True,
+                        terminate=False,
+                        success=False,
+                        extra=extra_rej,
+                    )
+        else:
+            report = verify_task_completion(session, summary, final_url, final_title, final_text)
+
+        outcome_status, completion_status = classify_termination_outcome(
+            is_success=is_success,
+            reason=summary if not is_success else report.reason,
+            report=report,
+            session=session,
+        )
+        msg_success = outcome_status == "success"
 
         controlled_tabs = session.tab_id and [session.tab_id] or []
         recent = session.history[-5:] if session.history else []
         rtsi_outcome = {
             "status": outcome_status,
+            "completion_status": completion_status,
+            "task_id": session.task_id,
+            "trace_id": session.trace_id,
             "summary": summary,
+            "failure_reason": "" if msg_success else (report.reason or summary),
             "steps": session.step,
             "final_url": final_url,
             "final_title": final_title,
             "controlled_tabs": controlled_tabs,
+            "evidence_urls": report.evidence_urls,
+            "evidence_excerpts": report.evidence_excerpts,
+            "verification": report.to_dict(),
+            "trace_events": list(session.trace_events[-25:]),
             "recent_comparisons": [
                 {"action": h.action, "comparison": h.comparison}
                 for h in recent
@@ -1029,18 +1324,18 @@ class RtsiMachine:
 
         ends_loop = self._settings.termination_ends_loop
         logger.info(
-            "RTSI %s %s in %d steps — %s",
-            session.id, outcome_status, session.step, summary[:60]
+            "RTSI %s %s (%s) in %d steps — %s",
+            session.id, outcome_status, completion_status, session.step, summary[:60]
         )
 
         await self._end_session(session, outcome_status)
 
         if ends_loop:
             return build_message(
-                message=f"Browser task {'done' if is_success else 'stopped'}.",
+                message=f"Browser task {'done' if msg_success else 'stopped'}.",
                 result={"rtsi_outcome": rtsi_outcome},
                 children=[],
-                was_category_call=False, terminate=True, success=True,
+                was_category_call=False, terminate=True, success=msg_success or not is_success,
                 extra={"rtsi_outcome": rtsi_outcome},
             )
         else:
@@ -1053,7 +1348,7 @@ class RtsiMachine:
                 message="Browser task finished.",
                 result={"rtsi_outcome": rtsi_outcome},
                 children=root_children,
-                was_category_call=True, terminate=False, success=True,
+                was_category_call=True, terminate=False, success=msg_success or not is_success,
             )
 
     async def _do_cross_question(
@@ -1109,7 +1404,7 @@ class RtsiMachine:
             token=token,
             question=question,
             attempts=0,
-            expires_at=time.time() + 120,
+            expires_at=time.time() + 60,
         )
         session.pending = pending
         session.state = State.AWAITING_USER
@@ -1174,18 +1469,22 @@ class RtsiMachine:
                 },
                 timeout=8.0,
             )
+            obs_meta = snap.get("observation_meta") or snap.get("page") or {}
+            url = obs_meta.get("url") or (snap.get("page") or {}).get("url")
+            title = obs_meta.get("title") or (snap.get("page") or {}).get("title") or ""
             text = render_observation(
                 snap,
                 unsubmitted_search=session.unsubmitted_search,
                 recovery_directive=session.recovery_directive,
+                visited_notes=session.visited_page_notes(current_url=str(url or "")),
             )
             session.ref_desc = parse_snapshot_refs(text)
             session.observation_generation = snap.get("generation")
             session.observation_id += 1
             session.current_state_fingerprint = self._compute_fingerprint(session, snap=snap)
-            url = (snap.get("page") or {}).get("url")
             if url:
                 session.record_url_checkpoint(str(url))
+            session.record_observation(url=str(url or ""), title=str(title), text=str(snap.get("text") or ""))
             if session.stall_level >= 2:
                 shot = await self._capture_screenshot(session)
                 if shot:
@@ -1210,7 +1509,10 @@ class RtsiMachine:
         allowed = allowed_tools(state, exits_open=exits)
 
         children = []
+        suppress_read = session.state == State.DECIDE and session.consecutive_read_count >= 3
         for tid in sorted(allowed):  # stable order
+            if suppress_read and tid == "root--browser--read-text":
+                continue
             tool = browser_tool_tree.get(tid)
             if tool is None:
                 continue
@@ -1228,13 +1530,29 @@ class RtsiMachine:
 
     def _rtsi_meta(self, session: RtsiSession) -> dict[str, Any]:
         max_steps = self._settings.max_steps
-        max_hops = max_steps * 3 + 10
+        policy = (self._settings.judge_policy or "adaptive").lower()
+        # Authoritative model-call budget aligned with Basket without over/under-estimating hops:
+        # adaptive uses ~1 call per action + reads/verification; always uses up to 3 calls per action.
+        verification_reserve = 2
+        if policy == "adaptive":
+            max_hops = max_steps + 24 + verification_reserve
+        elif self._settings.merge_compare_judge:
+            max_hops = max_steps * 2 + 16 + verification_reserve
+        else:
+            max_hops = max_steps * 3 + 10
         return {
             "session_id": session.id,
+            "task_id": session.task_id,
+            "trace_id": session.trace_id,
             "state": session.state.value,
+            "paused": session.paused,
             "step": session.step,
+            "browser_actions": session.step,
+            "internal_transitions": session.internal_transitions,
             "max_steps": max_steps,
             "max_hops": max_hops,
+            "verification_reserved": verification_reserve,
+            "judge_policy": policy,
             "observation_id": session.observation_id,
         }
 
@@ -1281,9 +1599,9 @@ class RtsiMachine:
             extra={"rtsi": self._rtsi_meta(session), "recoverable": True},
         )
 
-    def _render_sc(self, sc: dict[str, Any], action_desc: str) -> str:
+    def _render_sc(self, sc: dict[str, Any], action_desc: str, ref_desc: dict[str, str] | None = None) -> str:
         raw = self._settings.return_raw_state_change
-        return render_state_change(sc, action_desc=action_desc, ref_desc=session_ref_desc_noop(), raw=raw)
+        return render_state_change(sc, action_desc=action_desc, ref_desc=ref_desc or {}, raw=raw)
 
     def _build_action_desc(
         self, tool_id: str, arguments: dict[str, Any], ref_name: str
@@ -1458,6 +1776,9 @@ class RtsiMachine:
         """True if the state change is clean (adaptive policy skip condition)."""
         if not sc.get("ok", True):
             return False
+        causal = classify_causal_outcome(sc)
+        if causal == "NO_EFFECT":
+            return False
         effect = sc.get("effect", "none")
         if effect not in ("dom_changed", "value_set", "navigated", "none"):
             return False
@@ -1483,9 +1804,10 @@ class RtsiMachine:
 
     async def _end_session(self, session: RtsiSession, outcome: str) -> None:
         """End the session and call session.end on the extension (best effort)."""
-        self._sessions.end(outcome)
         session.state = State.ENDED
         session.outcome = outcome
+        session.record_trace_event("session_ended", outcome=outcome)
+        self._sessions.end(outcome)
         try:
             await self._bridge.call(
                 "session.end",
@@ -1494,43 +1816,58 @@ class RtsiMachine:
             )
         except Exception:
             pass
-        logger.info("RTSI session %s ended: %s", session.id, outcome)
+        logger.info("RTSI session %s [trace=%s] ended: %s", session.id, session.trace_id, outcome)
 
-    def _step_limit_response(self) -> dict[str, Any]:
+    def _step_limit_response(self, session: RtsiSession | None = None) -> dict[str, Any]:
+        steps = session.step if session is not None else self._settings.max_steps
         return build_message(
             message="I hit my step limit before finishing.",
-            result={"rtsi_outcome": {"status": "failed", "summary": "I hit my step limit before finishing.", "steps": self._settings.max_steps}},
+            result={
+                "rtsi_outcome": {
+                    "status": "failed",
+                    "completion_status": "partially_completed" if (session and session.successful_mutations > 0) else "failed",
+                    "summary": "I hit my step limit before finishing.",
+                    "steps": steps,
+                    "evidence_urls": list(session.url_checkpoints) if session else [],
+                }
+            },
             children=[terminate_summary, reset_summary],
             was_category_call=True, terminate=False, success=True,
         )
 
-    def _failure_limit_response(self) -> dict[str, Any]:
+    def _failure_limit_response(self, session: RtsiSession | None = None) -> dict[str, Any]:
+        steps = session.step if session is not None else 0
         return build_message(
             message="Too many consecutive errors; browser task stopped.",
-            result={"rtsi_outcome": {"status": "failed", "summary": "Too many consecutive errors.", "steps": 0}},
+            result={
+                "rtsi_outcome": {
+                    "status": "failed",
+                    "completion_status": "partially_completed" if (session and session.successful_mutations > 0) else "failed",
+                    "summary": "Too many consecutive errors.",
+                    "steps": steps,
+                    "evidence_urls": list(session.url_checkpoints) if session else [],
+                }
+            },
             children=[terminate_summary, reset_summary],
             was_category_call=True, terminate=False, success=True,
         )
 
-    def _repeat_limit_response(self) -> dict[str, Any]:
+    def _repeat_limit_response(self, session: RtsiSession | None = None) -> dict[str, Any]:
+        steps = session.step if session is not None else 0
         return build_message(
             message="Repeated the same action too many times; browser task stopped.",
-            result={"rtsi_outcome": {"status": "failed", "summary": "Repeated the same action 5 times with no effect.", "steps": 0}},
+            result={
+                "rtsi_outcome": {
+                    "status": "failed",
+                    "completion_status": "partially_completed" if (session and session.successful_mutations > 0) else "failed",
+                    "summary": "Repeated the same action 5 times with no effect.",
+                    "steps": steps,
+                    "evidence_urls": list(session.url_checkpoints) if session else [],
+                }
+            },
             children=[terminate_summary, reset_summary],
             was_category_call=True, terminate=False, success=True,
         )
-
-
-def session_ref_desc_noop() -> dict[str, str]:
-    return {}
-
-
-def _url_path(url: str) -> str:
-    try:
-        p = urllib.parse.urlparse(url)
-        return p.path
-    except Exception:
-        return url
 
 
 def _origin(url: str) -> str:

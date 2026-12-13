@@ -168,10 +168,27 @@ export async function useCurrentTab(): Promise<{ tab_id: number; url: string; ti
     throw new BridgeError('tab_not_found', 'No active tab found in current window');
   }
 
-  // Validate scheme
+  // Validate scheme and blockedHosts consistently with validateTargetUrl
   const url = activeTab.url || '';
-  if (BLOCKED_SCHEMES.some((s) => url.startsWith(s)) && !url.startsWith('about:blank')) {
+  if (
+    (BLOCKED_SCHEMES.some((s) => url.toLowerCase().startsWith(s)) && !url.toLowerCase().startsWith('about:blank')) ||
+    url.toLowerCase().startsWith('devtools://')
+  ) {
     throw new BridgeError('blocked_target', `Current tab has restricted URL: ${url}`);
+  }
+  if (url && !url.toLowerCase().startsWith('about:blank')) {
+    const settings = await getSettings();
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      for (const b of settings.blockedHosts) {
+        const bl = b.toLowerCase().trim();
+        if (bl && (host === bl || host.endsWith('.' + bl))) {
+          throw new BridgeError('blocked_target', `Host ${host} is blocked by user settings.`);
+        }
+      }
+    } catch (err) {
+      if (err instanceof BridgeError) throw err;
+    }
   }
 
   await adoptTab(activeTab.id);

@@ -1,13 +1,16 @@
 import { log } from './logger.js';
+import { invalidateSessionTokens } from './risk.js';
 import { getSessionState, updateSessionState } from './settings.js';
 
 export async function beginSession(sessionId: string): Promise<void> {
+  await invalidateSessionTokens();
   await updateSessionState({ activeSessionId: sessionId, paused: false });
   log('info', 'session', `Session ${sessionId} began`);
   await updateOverlayState(true);
 }
 
 export async function endSession(sessionId: string, outcome?: string): Promise<void> {
+  await invalidateSessionTokens(sessionId);
   await updateSessionState({ activeSessionId: null, paused: false });
   log('info', 'session', `Session ${sessionId} ended: ${outcome || 'done'}`);
   await updateOverlayState(false);
@@ -15,6 +18,7 @@ export async function endSession(sessionId: string, outcome?: string): Promise<v
 
 export async function abortSession(reason: string = 'user_abort'): Promise<void> {
   const session = await getSessionState();
+  await invalidateSessionTokens(session.activeSessionId || undefined);
   if (session.activeSessionId) {
     log('warn', 'session', `Session ${session.activeSessionId} aborted: ${reason}`);
     await updateSessionState({ activeSessionId: null, paused: true });

@@ -12,7 +12,7 @@ interface SnapshotItem {
   el: Element;
 }
 
-function getDeepActiveElement(): Element | null {
+export function getDeepActiveElement(): Element | null {
   let active: Element | null = document.activeElement;
   while (active && active.shadowRoot && active.shadowRoot.activeElement) {
     active = active.shadowRoot.activeElement;
@@ -26,19 +26,87 @@ function isSearchLikeInput(el: Element, role: string, name: string): boolean {
   if (el.getAttribute('enterkeyhint')?.toLowerCase() === 'search') return true;
   if (el.closest('[role="search"]')) return true;
   const form = el.closest('form');
-  if (form && form.querySelectorAll('input:not([type="hidden"])').length === 1) {
+  if (
+    form &&
+    form.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"])').length === 1
+  ) {
     return true;
   }
   const hints = `${name} ${el.getAttribute('name') || ''} ${el.getAttribute('id') || ''} ${el.getAttribute('placeholder') || ''}`;
   return /\b(search|query|find|lookup)\b/i.test(hints);
 }
 
+function deepContains(ancestor: Element, node: Node | null): boolean {
+  let cur: Node | null = node;
+  while (cur) {
+    if (cur === ancestor) return true;
+    if (ancestor.contains(cur)) return true;
+    const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
+    if (root && (root as ShadowRoot).host) {
+      cur = (root as ShadowRoot).host;
+      continue;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
 function findTopOpenModal(): Element | null {
-  const candidates = Array.from(
-    document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open]')
-  ).filter((el) => !el.hasAttribute('data-quince-overlay') && isElementVisible(el));
-  if (candidates.length === 0) return null;
-  return candidates[candidates.length - 1] || null;
+  const found: Element[] = [];
+  const visited = new Set<Element>();
+
+  function collect(root: Element | DocumentFragment) {
+    if (typeof (root as Element).querySelectorAll === 'function') {
+      const local = Array.from((root as Element).querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open]'));
+      for (const el of local) {
+        if (!visited.has(el) && !el.hasAttribute('data-quince-overlay') && isElementVisible(el)) {
+          visited.add(el);
+          found.push(el);
+        }
+      }
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+      acceptNode(node) {
+        const el = node as Element;
+        if (el.hasAttribute('data-quince-overlay')) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let cur = walker.nextNode() as Element | null;
+    while (cur) {
+      const tag = cur.tagName.toLowerCase();
+      if (
+        !visited.has(cur) &&
+        (cur.getAttribute('role') === 'dialog' || cur.getAttribute('aria-modal') === 'true' || (tag === 'dialog' && cur.hasAttribute('open'))) &&
+        isElementVisible(cur)
+      ) {
+        visited.add(cur);
+        found.push(cur);
+      }
+      if (cur.shadowRoot) {
+        collect(cur.shadowRoot);
+      }
+      cur = walker.nextNode() as Element | null;
+    }
+  }
+
+  const root = document.body || document.documentElement;
+  if (root) collect(root);
+  if (found.length === 0) return null;
+
+  let topEl = found[found.length - 1]!;
+  let topZ = -Infinity;
+  for (let i = 0; i < found.length; i++) {
+    const el = found[i]!;
+    const zRaw = window.getComputedStyle(el)?.zIndex || '0';
+    const zParsed = Number.parseInt(zRaw, 10);
+    const z = Number.isFinite(zParsed) ? zParsed : 0;
+    if (z >= topZ) {
+      topZ = z;
+      topEl = el;
+    }
+  }
+  return topEl;
 }
 
 function truncStr(s: string, maxLen: number): string {
@@ -65,7 +133,13 @@ export function generateSnapshot(options?: { scope?: 'viewport' | 'full'; max_ch
   const modalEl = findTopOpenModal();
 
   const items: SnapshotItem[] = [];
-  const scrollableContainers: Array<{ ref: string; role: string; name: string }> = [];
+  const scrollableContainers: Array<{
+    ref: string;
+    role: string;
+    name: string;
+    scroll_pct: number;
+    can_scroll: string[];
+  }> = [];
 
   function traverse(root: Element | DocumentFragment) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
@@ -94,25 +168,49 @@ export function generateSnapshot(options?: { scope?: 'viewport' | 'full'; max_ch
       const role = getElementRole(current);
       const name = getAccessibleName(current);
 
-      // Detect major inner scrollable containers
+      // Detect major inner scrollable containers (vertical or horizontal)
       if (
         scrollableContainers.length < 3 &&
         current !== document.body &&
-        current !== document.documentElement &&
-        current.clientHeight >= 100 &&
-        current.scrollHeight > current.clientHeight + 40
+        current !== document.documentElement
       ) {
         const style = window.getComputedStyle(current);
-        if (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay') {
+        const vertOverflow =
+          current.clientHeight >= 100 &&
+          current.scrollHeight > current.clientHeight + 40 &&
+          (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay');
+        const horizOverflow =
+          current.clientWidth >= 150 &&
+          current.scrollWidth > current.clientWidth + 40 &&
+          (style.overflowX === 'auto' || style.overflowX === 'scroll' || style.overflowX === 'overlay');
+        if (vertOverflow || horizOverflow) {
           const cRef = contentState.getOrCreateRef(current);
-          scrollableContainers.push({ ref: cRef, role, name: truncStr(name, 30) });
+          const maxV = Math.max(0, current.scrollHeight - current.clientHeight);
+          const scrollPct = maxV > 0 ? Math.round((current.scrollTop / maxV) * 100) : 0;
+          const dirs: string[] = [];
+          if (vertOverflow) {
+            if (current.scrollTop > 2) dirs.push('up');
+            if (current.scrollTop < maxV - 2) dirs.push('down');
+          }
+          if (horizOverflow) {
+            const maxH = Math.max(0, current.scrollWidth - current.clientWidth);
+            if (current.scrollLeft > 2) dirs.push('left');
+            if (current.scrollLeft < maxH - 2) dirs.push('right');
+          }
+          scrollableContainers.push({
+            ref: cRef,
+            role,
+            name: truncStr(name, 30),
+            scroll_pct: scrollPct,
+            can_scroll: dirs,
+          });
         }
       }
 
       if (INTERACTIVE_ROLES.has(role)) {
         const ref = contentState.getOrCreateRef(current);
         const inVp = isInViewport(current);
-        const inModal = modalEl ? modalEl.contains(current) : false;
+        const inModal = modalEl ? deepContains(modalEl, current) : false;
 
         let extraAttrs = '';
         if (current instanceof HTMLInputElement) {

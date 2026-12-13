@@ -1,11 +1,17 @@
 import { BridgeError } from '../../shared/errors.js';
 import { contentState } from '../state.js';
-import { ensureInViewport } from '../visibility.js';
+import { ensureInViewport, isElementVisible } from '../visibility.js';
 
 export function executeSelectOption(ref: string, optionTextOrValue: string): void {
   const el = contentState.getElement(ref);
   if (!el || !(el instanceof HTMLSelectElement)) {
+    if (contentState.isStaleRef(ref)) {
+      throw new BridgeError('stale_ref', `Select element with ref ${ref} became stale`);
+    }
     throw new BridgeError('not_found', `Select element with ref ${ref} not found`);
+  }
+  if (!isElementVisible(el)) {
+    throw new BridgeError('not_visible', `Select element with ref ${ref} is not visible`);
   }
 
   ensureInViewport(el);

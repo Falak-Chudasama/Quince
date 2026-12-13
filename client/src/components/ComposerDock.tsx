@@ -33,6 +33,29 @@ interface ComposerDockProps {
 
 const WAVEFORM_MULTIPLIERS = [0.45, 0.85, 1.0, 0.72, 0.5]
 
+const STORAGE_DIRECTIVE_OPTIONS = [
+  { tag: '@memory', label: '@memory', hint: 'Save 3rd-person fact to memory' },
+  { tag: '@note', label: '@note', hint: 'Save 3rd-person note' },
+] as const
+
+function getActiveDirectiveMatch(value: string, caret: number) {
+  const before = value.slice(0, caret)
+  const match = /(?:^|\s)(@[a-z]*)$/i.exec(before)
+  if (!match) return null
+  const token = match[1].toLowerCase()
+  const suggestions = STORAGE_DIRECTIVE_OPTIONS.filter((opt) =>
+    opt.tag.startsWith(token),
+  )
+  if (suggestions.length === 0 || suggestions.some((opt) => opt.tag === token)) {
+    return null
+  }
+  return {
+    start: before.length - match[1].length,
+    end: caret,
+    suggestions,
+  }
+}
+
 export const ComposerDock: React.FC<ComposerDockProps> = ({
   turnPhase,
   isRecording,
@@ -51,8 +74,10 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
   onCancelTurn,
 }) => {
   const [input, setInput] = useState('')
+  const [caretPos, setCaretPos] = useState(0)
   const [hasOverflow, setHasOverflow] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const activeDirective = getActiveDirectiveMatch(input, caretPos)
 
   const isGenerating =
     turnPhase === 'thinking' ||
@@ -94,7 +119,27 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
     onSendText(trimmed)
   }
 
+  const applyDirectiveSuggestion = (tag: string) => {
+    if (!activeDirective) return
+    const nextValue = `${input.slice(0, activeDirective.start)}${tag} ${input.slice(activeDirective.end)}`
+    const nextCaret = activeDirective.start + tag.length + 1
+    setInput(nextValue)
+    setCaretPos(nextCaret)
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (el) {
+        el.focus()
+        el.setSelectionRange(nextCaret, nextCaret)
+      }
+    })
+  }
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Tab' && activeDirective && activeDirective.suggestions.length > 0) {
+      e.preventDefault()
+      applyDirectiveSuggestion(activeDirective.suggestions[0].tag)
+      return
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       if (input.trim() && (!isGenerating || isSpeaking)) {
@@ -128,12 +173,38 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
           </div>
         )}
 
+        {activeDirective && (
+          <div className="mb-1.5 flex items-center gap-1.5 px-1" role="listbox" aria-label="Directive suggestions">
+            {activeDirective.suggestions.map((opt) => (
+              <button
+                key={opt.tag}
+                type="button"
+                onClick={() => applyDirectiveSuggestion(opt.tag)}
+                className="btn-interactive focus-ring inline-flex items-center gap-1.5 rounded-full glass-capsule border border-black/[0.08] dark:border-white/[0.12] px-2.5 py-1 text-[11px] font-medium text-stone-800 dark:text-stone-100 shadow-soft hover:border-quince-400/60"
+                title={`${opt.hint} (Tab)`}
+              >
+                <span className="font-mono text-quince-600 dark:text-quince-300">{opt.tag}</span>
+                <span className="text-stone-500 dark:text-stone-400">{opt.hint}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="rounded-3xl glass-panel border border-black/[0.08] dark:border-white/[0.11] shadow-glass px-3.5 pt-2.5 pb-2 transition-shadow focus-within:border-quince-400/60 dark:focus-within:border-quince-400/50">
           <textarea
             ref={textareaRef}
             rows={1}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              setInput(e.target.value)
+              setCaretPos(e.target.selectionStart ?? e.target.value.length)
+            }}
+            onClick={(e) =>
+              setCaretPos(e.currentTarget.selectionStart ?? input.length)
+            }
+            onKeyUp={(e) =>
+              setCaretPos(e.currentTarget.selectionStart ?? input.length)
+            }
             onKeyDown={handleKeyDown}
             placeholder={
               turnPhase === 'awaiting_user'

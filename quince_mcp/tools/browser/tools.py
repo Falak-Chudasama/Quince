@@ -102,15 +102,6 @@ read_text = QuinceTool(
     },
 )
 
-take_screenshot = QuinceTool(
-    tool_id=f"{_B}--take-screenshot",
-    description=(
-        "CAPTURE A VISUAL SCREENSHOT OF THE CURRENT TAB. "
-        "Use when DOM refs are missing, unlabeled, obscured, or previous actions had NO_EFFECT."
-    ),
-    feedback="Captured screenshot of the current tab.",
-)
-
 
 # ---------------------------------------------------------------------------
 # ACT tools — Tabs
@@ -451,7 +442,17 @@ record_comparison = QuinceTool(
             "type": "string",
             "description": "What changed after the action, based only on the change report. If nothing changed, say 'Nothing changed.'",
             "maxLength": 280,
-        }
+        },
+        "next_decision": {
+            "type": "string",
+            "enum": ["continue", "successful-termination", "unsuccessful-termination"],
+            "description": "Optional merged decision when MERGE_COMPARE_JUDGE is enabled.",
+        },
+        "decision_summary": {
+            "type": "string",
+            "description": "Optional summary or reason when next_decision terminates the task.",
+            "maxLength": 300,
+        },
     },
     required_arguments=["comparison"],
 )

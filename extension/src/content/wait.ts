@@ -8,18 +8,21 @@ export function waitForDomQuiet(
     let quietTimer: any = null;
 
     const observer = new MutationObserver((mutations) => {
-      // Ignore mutations originating inside the Quince overlay
+      let hasPageMutation = false;
       for (const m of mutations) {
         if ((m.target as Element)?.closest?.('[data-quince-overlay]')) {
           continue;
         }
+        hasPageMutation = true;
         mutationCount++;
       }
 
-      if (quietTimer) {
-        clearTimeout(quietTimer);
+      if (hasPageMutation) {
+        if (quietTimer) {
+          clearTimeout(quietTimer);
+        }
+        quietTimer = setTimeout(done, quietMs);
       }
-      quietTimer = setTimeout(done, quietMs);
     });
 
     const done = () => {
@@ -49,6 +52,7 @@ export function waitForDomQuiet(
       childList: true,
       subtree: true,
       attributes: true,
+      attributeFilter: ['class', 'disabled', 'hidden', 'aria-hidden', 'aria-expanded', 'aria-disabled', 'open', 'style', 'href', 'src'],
       characterData: true,
     });
 

@@ -51,7 +51,7 @@ def test_build_confirmation_question():
 async def test_confirmation_flow_no_declines():
     bridge = MagicMock()
     bridge.call = AsyncMock()
-    machine = RtsiMachine(bridge=bridge, settings=BridgeSettings())
+    machine = RtsiMachine(bridge=bridge, settings=BridgeSettings(judge_policy="always"))
 
     # Create active session in AWAITING_USER
     session = machine._sessions.begin()
@@ -90,7 +90,7 @@ async def test_confirmation_flow_yes_resends():
             "summary_line": "Message sent",
         }
     })
-    machine = RtsiMachine(bridge=bridge, settings=BridgeSettings())
+    machine = RtsiMachine(bridge=bridge, settings=BridgeSettings(judge_policy="always"))
 
     session = machine._sessions.begin()
     session.state = State.AWAITING_USER
@@ -124,7 +124,7 @@ async def test_confirmation_flow_yes_resends():
 async def test_confirmation_flow_ambiguous_retry_then_no():
     bridge = MagicMock()
     bridge.call = AsyncMock()
-    machine = RtsiMachine(bridge=bridge, settings=BridgeSettings())
+    machine = RtsiMachine(bridge=bridge, settings=BridgeSettings(judge_policy="always"))
 
     session = machine._sessions.begin()
     session.state = State.AWAITING_USER
@@ -163,7 +163,7 @@ async def test_confirmation_flow_ambiguous_retry_then_no():
 async def test_confirmation_flow_expired():
     bridge = MagicMock()
     bridge.call = AsyncMock()
-    machine = RtsiMachine(bridge=bridge, settings=BridgeSettings())
+    machine = RtsiMachine(bridge=bridge, settings=BridgeSettings(judge_policy="always"))
 
     session = machine._sessions.begin()
     session.state = State.AWAITING_USER

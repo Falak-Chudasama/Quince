@@ -154,6 +154,62 @@ export function installDomEnv(options = {}) {
       notifyObservers({ type: 'childList', target: this, addedNodes: [child], removedNodes: [] });
       return child;
     }
+    attachShadow() {
+      const host = this;
+      const sr = {
+        nodeType: 11,
+        host,
+        _children: [],
+        get children() { return this._children; },
+        get childNodes() { return this._children; },
+        appendChild(child) {
+          child.parentElement = null;
+          child.parentNode = sr;
+          sr._children.push(child);
+          notifyObservers({ type: 'childList', target: sr, addedNodes: [child], removedNodes: [] });
+          return child;
+        },
+        querySelector(sel) {
+          for (const c of sr._children) {
+            if (c.matches?.(sel)) return c;
+          }
+          return null;
+        },
+        querySelectorAll(sel) {
+          const out = [];
+          const walk = (arr) => {
+            for (const c of arr) {
+              if (c.matches?.(sel)) out.push(c);
+              if (c._children) walk(c._children);
+            }
+          };
+          walk(sr._children);
+          return out;
+        },
+      };
+      this.shadowRoot = sr;
+      return sr;
+    }
+    getRootNode() {
+      let cur = this;
+      while (cur.parentNode) {
+        if (cur.parentNode.nodeType === 11) return cur.parentNode;
+        cur = cur.parentNode;
+      }
+      return doc;
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === html || cur === body) return true;
+        if (cur.nodeType === 11 && cur.host) {
+          cur = cur.host;
+          continue;
+        }
+        cur = cur.parentNode;
+      }
+      return false;
+    }
     removeChild(child) {
       const idx = this._children.indexOf(child);
       if (idx >= 0) {
@@ -397,11 +453,18 @@ export function installDomEnv(options = {}) {
     },
   };
 
+  const rawUrl = options.url || 'https://example.com/';
+  let parsedLoc = { host: 'example.com', origin: 'https://example.com' };
+  try {
+    const u = new URL(rawUrl);
+    parsedLoc = { host: u.host || 'example.com', origin: u.origin || 'https://example.com' };
+  } catch {}
+
   const win = {
     innerHeight: options.innerHeight || 800,
     innerWidth: options.innerWidth || 1280,
     scrollY: 0,
-    location: { href: options.url || 'https://example.com/', host: 'example.com' },
+    location: { href: rawUrl, host: parsedLoc.host, origin: parsedLoc.origin },
     getComputedStyle(el) {
       return el._style;
     },

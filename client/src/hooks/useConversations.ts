@@ -227,8 +227,17 @@ export function useConversations() {
           return updater(msg)
         })
         if (!touched) return
+        const firstUserMsg = nextMessages[0]
+        const nextTitle =
+          conv.title === 'Voice Session' &&
+          firstUserMsg?.role === 'user' &&
+          firstUserMsg.content &&
+          firstUserMsg.content !== 'Listening...'
+            ? deriveConversationTitle(firstUserMsg.content)
+            : conv.title
         const updatedDraft: Conversation = {
           ...conv,
+          title: nextTitle,
           updatedAt: Date.now(),
           messages: nextMessages,
         }
@@ -255,9 +264,16 @@ export function useConversations() {
             touched = true
             return updater(msg)
           })
-          return touched
-            ? { ...conv, updatedAt: Date.now(), messages: nextMessages }
-            : conv
+          if (!touched) return conv
+          const firstUserMsg = nextMessages[0]
+          const nextTitle =
+            conv.title === 'Voice Session' &&
+            firstUserMsg?.role === 'user' &&
+            firstUserMsg.content &&
+            firstUserMsg.content !== 'Listening...'
+              ? deriveConversationTitle(firstUserMsg.content)
+              : conv.title
+          return { ...conv, title: nextTitle, updatedAt: Date.now(), messages: nextMessages }
         }),
       )
     },

@@ -48,6 +48,7 @@ export class ContentState {
     this.generation++;
     this.nextRef = 1;
     this.refToEl.clear();
+    this.elToRef = new WeakMap<Element, string>();
     this.descriptors.clear();
     this.pendingPre = null;
     this.pendingActionMeta = null;
@@ -55,7 +56,7 @@ export class ContentState {
 
   getOrCreateRef(el: Element): string {
     const existing = this.elToRef.get(el);
-    if (existing) {
+    if (existing && this.refToEl.get(existing)?.deref() === el) {
       return existing;
     }
     const ref = this.frameKey === 'top' ? `e${this.nextRef++}` : `${this.frameKey}.e${this.nextRef++}`;
@@ -67,7 +68,17 @@ export class ContentState {
   getElement(ref: string): Element | null {
     const weak = this.refToEl.get(ref);
     if (!weak) return null;
-    return weak.deref() || null;
+    const el = weak.deref();
+    if (!el || (el as any).isConnected === false) {
+      return null;
+    }
+    return el;
+  }
+
+  isStaleRef(ref: string): boolean {
+    if (!ref) return false;
+    if (this.getElement(ref)) return false;
+    return this.refToEl.has(ref) || this.descriptors.has(ref);
   }
 }
 

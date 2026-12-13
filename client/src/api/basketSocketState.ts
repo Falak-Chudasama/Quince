@@ -4,6 +4,7 @@ import { createId } from '../lib/utils'
 export interface IncomingBasketEvent {
   application?: string
   type: string
+  mode?: string
   code?: string
   message?: string
   data?: unknown
@@ -140,14 +141,38 @@ export function turnRuntimeReducer(
 
         case 'started':
         case 'pipeline.started': {
-          const mode = typeof payload?.mode === 'string' ? payload.mode : undefined
+          const mode =
+            typeof payload?.mode === 'string'
+              ? payload.mode
+              : typeof action.event.mode === 'string'
+                ? action.event.mode
+                : undefined
           if (state.phase === 'awaiting_user') return state
+          const nextPhase: TurnPhase =
+            mode === 'voice_to_voice'
+              ? 'listening'
+              : mode === 'text'
+                ? 'thinking'
+                : state.turnMode === 'voice' && state.phase === 'listening'
+                  ? 'listening'
+                  : 'thinking'
           return {
             ...state,
-            phase: mode === 'voice_to_voice' ? 'listening' : 'thinking',
+            phase: nextPhase,
             lastError: null,
           }
         }
+
+        case 'final':
+          return state.phase === 'idle'
+            ? state
+            : {
+                ...state,
+                phase: 'idle',
+                rtsiActive: false,
+                transcriptPreview: '',
+                rtsiSteps: completeRunningSteps(state.rtsiSteps),
+              }
 
         case 'stt.started':
           return {

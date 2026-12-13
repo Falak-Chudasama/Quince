@@ -78,13 +78,31 @@ export function useBasketSocket({
   const streamingListenersRef = useRef<Set<(payload: StreamingPayload | null) => void>>(new Set())
   const rafFlushRef = useRef<number | null>(null)
   const turnStateRef = useRef(turnState)
+  const voiceAttemptIdRef = useRef(0)
+  const wsStreamReadyRef = useRef(false)
+  const pendingAudioChunksRef = useRef<ArrayBuffer[]>([])
+  const pendingStopVoiceRef = useRef(false)
   const voiceTurnTargetRef = useRef<{
     conversationId: string
     userMessageId: string | null
     assistantMessageId: string
     awaitingReply: boolean
+    gotTranscript: boolean
   } | null>(null)
   const mountedRef = useRef(true)
+
+  const cleanupVoiceCapture = useCallback((invalidateAttempt = true) => {
+    if (invalidateAttempt) {
+      voiceAttemptIdRef.current += 1
+    }
+    wsStreamReadyRef.current = false
+    pendingStopVoiceRef.current = false
+    pendingAudioChunksRef.current = []
+    micRef.current?.stop()
+    micRef.current = null
+    setIsRecording(false)
+    setMicLevel(0)
+  }, [])
 
   useEffect(() => {
     turnStateRef.current = turnState
@@ -221,9 +239,33 @@ export function useBasketSocket({
       turnStateRef.current = next
       dispatch({ type: 'ws_event', event: evt })
 
+      if (evt.type === 'started' && next.turnMode === 'voice') {
+        wsStreamReadyRef.current = true
+        const activeWs = wsRef.current
+        if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+          const queued = pendingAudioChunksRef.current
+          pendingAudioChunksRef.current = []
+          for (const chunk of queued) {
+            activeWs.send(chunk)
+          }
+          if (pendingStopVoiceRef.current) {
+            pendingStopVoiceRef.current = false
+            activeWs.send(JSON.stringify({ type: 'stop' }))
+            const transcribingAction = { type: 'ws_event' as const, event: { type: 'stt.started' } }
+            const nextTranscribing = turnRuntimeReducer(turnStateRef.current, transcribingAction)
+            turnStateRef.current = nextTranscribing
+            dispatch(transcribingAction)
+          }
+        } else {
+          pendingAudioChunksRef.current = []
+          pendingStopVoiceRef.current = false
+        }
+      }
+
       if (evt.type === 'stt.final' && typeof evt.data === 'string' && evt.data.trim()) {
         const target = voiceTurnTargetRef.current
         if (target && !target.awaitingReply && target.userMessageId) {
+          target.gotTranscript = true
           const transcript = evt.data.trim()
           callbacksRef.current.onUpdateMessage(
             target.conversationId,
@@ -248,28 +290,57 @@ export function useBasketSocket({
         cancelPendingRafFlush()
         notifyStreamingListeners(null)
         syncAssistantMessage(next, true)
-      } else if (evt.type === 'pipeline.completed') {
+      } else if (evt.type === 'pipeline.completed' || evt.type === 'final') {
         cancelPendingRafFlush()
         notifyStreamingListeners(null)
-        syncAssistantMessage(next, false)
+        cleanupVoiceCapture(false)
+        const target = voiceTurnTargetRef.current
+        if (target && !target.awaitingReply && target.userMessageId && !target.gotTranscript) {
+          callbacksRef.current.onUpdateMessage(
+            target.conversationId,
+            target.userMessageId,
+            (m) => ({
+              ...m,
+              content: m.content === 'Listening...' ? 'No speech detected' : m.content,
+            }),
+          )
+          syncAssistantMessage(next, false, {
+            error: 'No speech detected — please try again.',
+          })
+        } else {
+          syncAssistantMessage(next, false)
+        }
         voiceTurnTargetRef.current = null
         callbacksRef.current.onTurnCompleted?.()
       } else if (evt.type === 'cancelled') {
         cancelPendingRafFlush()
         notifyStreamingListeners(null)
+        cleanupVoiceCapture(true)
         syncAssistantMessage(next, false, { stopped: true })
         voiceTurnTargetRef.current = null
       } else if (evt.type === 'error') {
         cancelPendingRafFlush()
         notifyStreamingListeners(null)
+        cleanupVoiceCapture(true)
         const errMsg = next.lastError?.message || 'Something went wrong'
+        const target = voiceTurnTargetRef.current
+        if (target && !target.awaitingReply && target.userMessageId && !target.gotTranscript) {
+          callbacksRef.current.onUpdateMessage(
+            target.conversationId,
+            target.userMessageId,
+            (m) => ({
+              ...m,
+              content: m.content === 'Listening...' ? 'Voice capture failed' : m.content,
+            }),
+          )
+        }
         syncAssistantMessage(next, false, { error: errMsg })
         voiceTurnTargetRef.current = null
         callbacksRef.current.onNotifyError?.(errMsg)
         callbacksRef.current.onErrorSound?.()
       }
     },
-    [cancelPendingRafFlush, notifyStreamingListeners, scheduleStreamingFlush, syncAssistantMessage],
+    [cancelPendingRafFlush, cleanupVoiceCapture, notifyStreamingListeners, scheduleStreamingFlush, syncAssistantMessage],
   )
 
   const connect = useCallback(() => {
@@ -346,15 +417,14 @@ export function useBasketSocket({
         if (turnStateRef.current.phase !== 'idle') {
           cancelPendingRafFlush()
           notifyStreamingListeners(null)
-          micRef.current?.stop()
-          micRef.current = null
-          setIsRecording(false)
-          setMicLevel(0)
+          cleanupVoiceCapture(true)
           const next = turnRuntimeReducer(turnStateRef.current, { type: 'ws_disconnected' })
           turnStateRef.current = next
           dispatch({ type: 'ws_disconnected' })
           syncAssistantMessage(next, false, { error: 'Connection lost' })
           voiceTurnTargetRef.current = null
+        } else {
+          cleanupVoiceCapture(true)
         }
         const attempt = reconnectAttemptRef.current + 1
         reconnectAttemptRef.current = attempt
@@ -625,11 +695,18 @@ export function useBasketSocket({
         dispatch(beginAction)
       }
 
+      voiceAttemptIdRef.current += 1
+      const attemptId = voiceAttemptIdRef.current
+      wsStreamReadyRef.current = false
+      pendingStopVoiceRef.current = false
+      pendingAudioChunksRef.current = []
+
       voiceTurnTargetRef.current = {
         conversationId,
         userMessageId,
         assistantMessageId,
         awaitingReply: awaitingUser,
+        gotTranscript: false,
       }
 
       try {
@@ -639,6 +716,7 @@ export function useBasketSocket({
             application: 'quince',
             mode: settings.rtsiEnabled ? 'rtsi' : 'auto',
             cloud: Boolean(settings.cloud),
+            synthesize_speech: settings.synthesizeSpeech,
             stream: true,
             sample_rate: 16000,
             chat_id: conversationId,
@@ -665,34 +743,66 @@ export function useBasketSocket({
 
         const controller = await startMicCapture(
           (chunk) => {
-            if (ws.readyState === WebSocket.OPEN) {
+            if (voiceAttemptIdRef.current !== attemptId || ws.readyState !== WebSocket.OPEN) {
+              return
+            }
+            if (wsStreamReadyRef.current) {
               ws.send(chunk)
+            } else if (pendingAudioChunksRef.current.length < 60) {
+              pendingAudioChunksRef.current.push(chunk)
             }
           },
-          (level) => setMicLevel(level),
+          (level) => {
+            if (voiceAttemptIdRef.current === attemptId) {
+              setMicLevel(level)
+            }
+          },
         )
+        if (!mountedRef.current || voiceAttemptIdRef.current !== attemptId || ws.readyState !== WebSocket.OPEN) {
+          controller.stop()
+          return
+        }
         micRef.current = controller
         setIsRecording(true)
       } catch (err) {
-        setIsRecording(false)
-        setMicLevel(0)
+        cleanupVoiceCapture(true)
         const errMsg = err instanceof Error ? err.message : 'Unable to access microphone.'
         resetActiveTurnInFinally(errMsg)
         callbacksRef.current.onNotifyError?.(errMsg)
         callbacksRef.current.onErrorSound?.()
       }
     },
-    [resetActiveTurnInFinally],
+    [cleanupVoiceCapture, resetActiveTurnInFinally],
   )
 
   const stopVoice = useCallback(() => {
+    voiceAttemptIdRef.current += 1
     micRef.current?.stop()
     micRef.current = null
     setIsRecording(false)
     setMicLevel(0)
     const ws = wsRef.current
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      wsStreamReadyRef.current = false
+      pendingStopVoiceRef.current = false
+      pendingAudioChunksRef.current = []
+      return
+    }
+    if (wsStreamReadyRef.current) {
+      const queued = pendingAudioChunksRef.current
+      pendingAudioChunksRef.current = []
+      for (const chunk of queued) {
+        ws.send(chunk)
+      }
       ws.send(JSON.stringify({ type: 'stop' }))
+      const next = turnRuntimeReducer(turnStateRef.current, {
+        type: 'ws_event',
+        event: { type: 'stt.started' },
+      })
+      turnStateRef.current = next
+      dispatch({ type: 'ws_event', event: { type: 'stt.started' } })
+    } else {
+      pendingStopVoiceRef.current = true
     }
   }, [])
 
@@ -700,10 +810,7 @@ export function useBasketSocket({
     acceptAudioRef.current = false
     cancelPendingRafFlush()
     notifyStreamingListeners(null)
-    micRef.current?.stop()
-    micRef.current = null
-    setIsRecording(false)
-    setMicLevel(0)
+    cleanupVoiceCapture(true)
     playerRef.current?.stopAll()
     sseAbortRef.current?.abort()
     sseAbortRef.current = null
@@ -719,7 +826,7 @@ export function useBasketSocket({
     dispatch({ type: 'local_cancel' })
     syncAssistantMessage(next, false, { stopped: true })
     voiceTurnTargetRef.current = null
-  }, [cancelPendingRafFlush, notifyStreamingListeners, syncAssistantMessage])
+  }, [cancelPendingRafFlush, cleanupVoiceCapture, notifyStreamingListeners, syncAssistantMessage])
 
   const stopAudioPlayback = useCallback(() => {
     acceptAudioRef.current = false

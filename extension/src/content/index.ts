@@ -5,11 +5,10 @@ import { executePressKey } from './actions/key.js';
 import { executeScroll } from './actions/scroll.js';
 import { executeSelectOption } from './actions/select.js';
 import { executeType } from './actions/type.js';
-import { getAccessibleName } from './accname.js';
 import { captureState, computeStateChange } from './diff.js';
 import { findInPage, readText } from './find.js';
+import { inspectTargetForRisk } from './inspect.js';
 import { setOverlayActive } from './overlay.js';
-import { isSensitiveField } from './redact.js';
 import { getElementRole } from './roles.js';
 import { generateSnapshot } from './snapshot.js';
 import { contentState } from './state.js';
@@ -35,39 +34,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.method === 'inspect_target') {
-    const el = contentState.getElement(msg.params.ref);
-    if (!el) {
-      sendResponse({ error: { code: 'not_found', message: `Ref ${msg.params.ref} not found` } });
-      return false;
+    try {
+      const result = inspectTargetForRisk(msg.params || {});
+      sendResponse({ result });
+    } catch (err: any) {
+      sendResponse({
+        error: {
+          code: err?.code || 'not_found',
+          message: err?.message || 'Target element not found',
+        },
+      });
     }
-
-    const name = getAccessibleName(el);
-    const role = getElementRole(el);
-    const tag = el.tagName.toLowerCase();
-    const isSubmit = (el instanceof HTMLInputElement && el.type === 'submit') || (tag === 'button' && (el as HTMLButtonElement).type === 'submit');
-
-    const form = el.closest('form');
-    let hasSensitiveForm = false;
-    if (form) {
-      const inputs = form.querySelectorAll('input');
-      for (const inp of Array.from(inputs)) {
-        if (isSensitiveField(inp)) {
-          hasSensitiveForm = true;
-          break;
-        }
-      }
-    }
-
-    sendResponse({
-      result: {
-        name,
-        role,
-        tag,
-        host: window.location.host,
-        isSubmit,
-        hasSensitiveForm,
-      },
-    });
     return false;
   }
 
@@ -120,6 +97,7 @@ async function handleMethodCall(method: string, params: any): Promise<any> {
   const targetEl = params.ref ? contentState.getElement(params.ref) : null;
   const targetRole = targetEl ? getElementRole(targetEl) : undefined;
   let containerScrolled = false;
+  let containerScroll: { before: number; after: number; max: number; pct: number } | undefined;
 
   // Execute action
   switch (method) {
@@ -139,9 +117,24 @@ async function handleMethodCall(method: string, params: any): Promise<any> {
       const containerRef = params.container_ref || (params.direction !== 'to_element' ? params.ref : undefined);
       const containerEl = containerRef ? contentState.getElement(containerRef) : null;
       const beforeContainerTop = containerEl ? containerEl.scrollTop : 0;
+      const beforeContainerLeft = containerEl ? containerEl.scrollLeft : 0;
       executeScroll(params);
-      if (containerEl && Math.abs(containerEl.scrollTop - beforeContainerTop) > 2) {
-        containerScrolled = true;
+      if (containerEl) {
+        const movedV = Math.abs(containerEl.scrollTop - beforeContainerTop) > 2;
+        const movedH = Math.abs(containerEl.scrollLeft - beforeContainerLeft) > 2;
+        if (movedV || movedH) {
+          containerScrolled = true;
+          const maxV = Math.max(0, (containerEl.scrollHeight || 0) - (containerEl.clientHeight || 0));
+          const maxH = Math.max(0, (containerEl.scrollWidth || 0) - (containerEl.clientWidth || 0));
+          const after = movedV ? containerEl.scrollTop : containerEl.scrollLeft;
+          const max = movedV ? maxV : maxH;
+          containerScroll = {
+            before: movedV ? beforeContainerTop : beforeContainerLeft,
+            after,
+            max,
+            pct: max > 0 ? Math.round((after / max) * 100) : 0,
+          };
+        }
       }
       break;
     }
@@ -172,6 +165,7 @@ async function handleMethodCall(method: string, params: any): Promise<any> {
     ref: params.ref,
     targetRole,
     containerScrolled,
+    containerScroll,
     startTime: Date.now(),
   };
 

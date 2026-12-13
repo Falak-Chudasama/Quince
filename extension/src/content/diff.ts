@@ -10,67 +10,76 @@ export function captureState(): Capture {
   const messages: string[] = [];
   let modalRef: string | undefined;
 
-  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT, {
-    acceptNode(node) {
-      const el = node as Element;
-      if (el.hasAttribute('data-quince-overlay') || !isElementVisible(el)) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      return NodeFilter.FILTER_ACCEPT;
-    },
-  });
-
-  let el = walker.nextNode() as Element | null;
-  while (el) {
-    const role = getElementRole(el);
-
-    if (INTERACTIVE_ROLES.has(role)) {
-      const ref = contentState.getOrCreateRef(el);
-      const name = getAccessibleName(el);
-      const inVp = isInViewport(el);
-
-      if (role === 'dialog' || el.getAttribute('aria-modal') === 'true') {
-        modalRef = ref;
-      }
-
-      const item: ElementSnapshotItem = {
-        role,
-        name,
-        inViewport: inVp,
-      };
-
-      if (el instanceof HTMLInputElement) {
-        item.value = el.type === 'password' ? '[REDACTED]' : el.value;
-        if (el.type === 'checkbox' || el.type === 'radio') {
-          item.checked = el.checked;
+  function walk(root: Element | DocumentFragment) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+      acceptNode(node) {
+        const el = node as Element;
+        if (el.hasAttribute('data-quince-overlay') || !isElementVisible(el)) {
+          return NodeFilter.FILTER_REJECT;
         }
-      } else if (el instanceof HTMLTextAreaElement) {
-        item.value = el.value;
-      } else if (el instanceof HTMLSelectElement) {
-        item.value = el.value;
-      }
-      if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-        item.disabled = true;
-      }
-      const exp = el.getAttribute('aria-expanded');
-      if (exp === 'true' || exp === 'false') {
-        item.expanded = exp;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+
+    let el = walker.nextNode() as Element | null;
+    while (el) {
+      if (el.shadowRoot) {
+        walk(el.shadowRoot);
       }
 
-      els.set(ref, item);
+      const role = getElementRole(el);
+
+      if (INTERACTIVE_ROLES.has(role)) {
+        const ref = contentState.getOrCreateRef(el);
+        const name = getAccessibleName(el);
+        const inVp = isInViewport(el);
+
+        if (role === 'dialog' || el.getAttribute('aria-modal') === 'true' || (el.tagName.toLowerCase() === 'dialog' && el.hasAttribute('open'))) {
+          modalRef = ref;
+        }
+
+        const item: ElementSnapshotItem = {
+          role,
+          name,
+          inViewport: inVp,
+        };
+
+        if (el instanceof HTMLInputElement) {
+          item.value = el.type === 'password' ? '[REDACTED]' : el.value;
+          if (el.type === 'checkbox' || el.type === 'radio') {
+            item.checked = el.checked;
+          }
+        } else if (el instanceof HTMLTextAreaElement) {
+          item.value = el.value;
+        } else if (el instanceof HTMLSelectElement) {
+          item.value = el.value;
+        }
+        if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+          item.disabled = true;
+        }
+        const exp = el.getAttribute('aria-expanded');
+        if (exp === 'true' || exp === 'false') {
+          item.expanded = exp;
+        }
+
+        els.set(ref, item);
+      }
+
+      // Check toasts / alert live messages
+      const live = el.getAttribute('aria-live') || el.getAttribute('role');
+      if (live === 'assertive' || live === 'alert' || live === 'status' || el.classList.contains('toast')) {
+        const txt = (el.textContent || '').trim();
+        if (txt && !messages.includes(txt)) {
+          messages.push(txt.slice(0, 140));
+        }
+      }
+
+      el = walker.nextNode() as Element | null;
     }
-
-    // Check toasts / alert live messages
-    const live = el.getAttribute('aria-live') || el.getAttribute('role');
-    if (live === 'assertive' || live === 'alert' || live === 'status' || el.classList.contains('toast')) {
-      const txt = (el.textContent || '').trim();
-      if (txt && !messages.includes(txt)) {
-        messages.push(txt.slice(0, 140));
-      }
-    }
-
-    el = walker.nextNode() as Element | null;
   }
+
+  const root = document.body || document.documentElement;
+  if (root) walk(root);
 
   let activeEl: Element | null = document.activeElement;
   while (activeEl && activeEl.shadowRoot && activeEl.shadowRoot.activeElement) {
@@ -111,7 +120,13 @@ export function computeStateChange(
   pre: Capture,
   post: Capture,
   waitInfo: { settled: boolean; reason: string; elapsed_ms: number; mutation_count?: number },
-  actionMeta?: { method?: string; ref?: string; targetRole?: string; containerScrolled?: boolean }
+  actionMeta?: {
+    method?: string;
+    ref?: string;
+    targetRole?: string;
+    containerScrolled?: boolean;
+    containerScroll?: { before: number; after: number; max: number; pct: number };
+  }
 ): any {
   const added: Array<{ ref: string; desc: string; role: string; in_viewport?: boolean }> = [];
   const removed: Array<{ ref: string; desc: string; role: string }> = [];
@@ -204,8 +219,15 @@ export function computeStateChange(
   } else if (causalOutcome === 'VALUE_CHANGED') {
     summary += ' | Value updated';
   } else if (causalOutcome === 'SCROLLED') {
-    const pct = post.maxScroll > 0 ? Math.round((post.scroll / post.maxScroll) * 100) : 0;
-    summary += ` | Scrolled to ${pct}%`;
+    const pct =
+      actionMeta?.containerScroll !== undefined
+        ? actionMeta.containerScroll.pct
+        : post.maxScroll > 0
+          ? Math.round((post.scroll / post.maxScroll) * 100)
+          : 0;
+    summary += actionMeta?.containerScroll
+      ? ` | Scrolled container to ${pct}%`
+      : ` | Scrolled to ${pct}%`;
   } else {
     summary += ' | No visible change';
   }
@@ -223,8 +245,15 @@ export function computeStateChange(
     }
   }
 
-  const scrollPct = post.maxScroll > 0 ? Math.round((post.scroll / post.maxScroll) * 100) : 0;
-  const atBottom = post.maxScroll <= 2 || post.scroll >= post.maxScroll - 2;
+  const activeScroll = actionMeta?.containerScroll;
+  const scrollPct = activeScroll
+    ? activeScroll.pct
+    : post.maxScroll > 0
+      ? Math.round((post.scroll / post.maxScroll) * 100)
+      : 0;
+  const atBottom = activeScroll
+    ? activeScroll.max <= 2 || activeScroll.after >= activeScroll.max - 2
+    : post.maxScroll <= 2 || post.scroll >= post.maxScroll - 2;
   const targetRef = actionMeta?.ref;
   const targetRole =
     actionMeta?.targetRole ||
@@ -270,9 +299,9 @@ export function computeStateChange(
     messages: newMessages,
     no_visible_change: noVisibleChange,
     scroll: {
-      before: pre.scroll,
-      after: post.scroll,
-      max: post.maxScroll,
+      before: activeScroll ? activeScroll.before : pre.scroll,
+      after: activeScroll ? activeScroll.after : post.scroll,
+      max: activeScroll ? activeScroll.max : post.maxScroll,
       pct: scrollPct,
       at_bottom: atBottom,
       revealed_headings: revealedHeadings,

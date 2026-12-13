@@ -107,6 +107,34 @@ async def navigate_impl(tool_id: str, arguments: dict[str, Any] | None = None) -
                 success=False,
             )
 
+    # --- RTSI Sandbox Enforcement ---
+    # While a browser RTSI session is active, disallow direct pivot to non-browser
+    # tools (e.g., system shell or filesystem) unless the caller terminates/resets first.
+    if tool_id == "root":
+        try:
+            from quince_mcp.rtsi.machine import get_rtsi_machine
+            machine = get_rtsi_machine()
+            if machine.has_active_session():
+                await machine.abort_active_session(outcome="interrupted")
+        except Exception:
+            pass
+    elif tool_id not in ("terminate", "reset", "root--chat") and not (
+        tool_id == "root--browser" or tool_id.startswith("root--browser--")
+    ):
+        try:
+            from quince_mcp.rtsi.machine import get_rtsi_machine
+            machine = get_rtsi_machine()
+            if machine.has_active_session():
+                return build_message(
+                    message=f"Tool {tool_id} is blocked while an active browser RTSI session is running.",
+                    error="not_allowed_in_state",
+                    was_category_call=False,
+                    terminate=False,
+                    success=False,
+                )
+        except Exception:
+            pass
+
     # --- Existing behaviour (unchanged) ---
     if tool_id == "terminate" or tool_id == "root--chat":
         # End any active RTSI session cleanly before terminating.

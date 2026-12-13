@@ -60,7 +60,9 @@ async function initPopup() {
   }
 
   pauseBtn.onclick = async () => {
-    await chrome.storage.session.set({ paused: !session.paused });
+    await new Promise<void>((resolve) => {
+      chrome.runtime.sendMessage({ type: 'set_paused', paused: !session.paused }, () => resolve());
+    });
     window.close();
   };
 
