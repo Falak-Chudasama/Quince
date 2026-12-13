@@ -149,6 +149,13 @@ class QuinceClient:
             logger.warning("Cannot start recording: not connected to Basket.")
             return
 
+        if getattr(self.microphone, "_stream", None) is None:
+            try:
+                self.microphone.open()
+            except AudioStreamError as exc:
+                logger.warning("Cannot start recording: microphone unavailable (%s).", exc)
+                return
+
         self._turn_token += 1
         turn_token = self._turn_token
 
@@ -532,8 +539,10 @@ class QuinceClient:
         except AudioStreamError as exc:
             logger.warning("Audio player setup failed (%s). Audio playback disabled.", exc)
 
-        if mic_ok:
+        try:
             self.hotkey.install()
+        except Exception as exc:
+            logger.warning("Could not install push-to-talk hotkey (%s): %s", self._settings.input.push_to_talk_hotkey, exc)
         self.status.start()
         self.status.set(turn="idle", connection="connecting")
 
@@ -575,8 +584,10 @@ class QuinceClient:
             except asyncio.CancelledError:
                 pass
 
-            if mic_ok:
+            try:
                 self.hotkey.uninstall()
+            except Exception:
+                pass
             await self.connection.close()
             if player_ok:
                 self.player.close()

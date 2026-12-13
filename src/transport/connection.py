@@ -21,7 +21,7 @@ class BasketConnection:
 
     @property
     def is_connected(self) -> bool:
-        return self._socket is not None
+        return self._socket is not None and getattr(self._socket, "close_code", None) is None
 
     # ------------------------------------------------------------
     # SINGLE CONNECTION ATTEMPT
@@ -32,14 +32,16 @@ class BasketConnection:
             socket = await asyncio.wait_for(
                 websockets.connect(
                     self._settings.ws_url,
+                    open_timeout=self._settings.connect_timeout,
+                    close_timeout=2.0,
                     ping_interval=self._settings.ping_interval,
                     ping_timeout=self._settings.ping_timeout,
                     max_size=self._settings.max_size,
                 ),
-                timeout=self._settings.connect_timeout,
+                timeout=self._settings.connect_timeout + 1.0,
             )
 
-        except asyncio.TimeoutError as exc:
+        except (asyncio.TimeoutError, TimeoutError) as exc:
             raise ConnectionFailedError(
                 f"Timed out connecting to Basket at {self._settings.ws_url}"
             ) from exc

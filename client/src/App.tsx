@@ -86,6 +86,7 @@ export const App: React.FC = () => {
   const [prefillPrompt, setPrefillPrompt] = useState<string | undefined>(undefined)
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null)
   const messageAudioRef = useRef<HTMLAudioElement | null>(null)
+  const ctrlQDownAtRef = useRef<number | null>(null)
 
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>({
     basketReachable: false,
@@ -306,10 +307,22 @@ export const App: React.FC = () => {
     }
   }, [startNewDraft, stopMessagePlayback])
 
-  // Global keyboard shortcuts (Ctrl+K, Ctrl+Shift+O, Ctrl+B, Esc, Y/N confirmations)
+  // Global keyboard shortcuts (Ctrl+Q, Ctrl+K, Ctrl+Shift+O, Ctrl+B, Esc, Y/N confirmations)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey
+      if (mod && !e.shiftKey && !e.altKey && (e.key.toLowerCase() === 'q' || e.code === 'KeyQ')) {
+        e.preventDefault()
+        if (e.repeat) return
+        if (isRecording) {
+          ctrlQDownAtRef.current = null
+          handleStopVoice()
+        } else {
+          ctrlQDownAtRef.current = Date.now()
+          handleStartVoice()
+        }
+        return
+      }
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setSearchOpen((prev) => !prev)
@@ -361,11 +374,33 @@ export const App: React.FC = () => {
       }
     }
 
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (ctrlQDownAtRef.current === null) return
+      if (
+        e.key.toLowerCase() === 'q' ||
+        e.code === 'KeyQ' ||
+        e.key === 'Control' ||
+        e.key === 'Meta'
+      ) {
+        const heldMs = Date.now() - ctrlQDownAtRef.current
+        ctrlQDownAtRef.current = null
+        if (heldMs >= 350 && isRecording) {
+          handleStopVoice()
+        }
+      }
+    }
+
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+    }
   }, [
     handleCancelAll,
     handleNewChat,
+    handleStartVoice,
+    handleStopVoice,
     isRecording,
     isSpeaking,
     searchOpen,

@@ -67,6 +67,9 @@ export function useBasketSocket({
   const reconnectAttemptRef = useRef(0)
   const reconnectTimerRef = useRef<number | null>(null)
   const pingTimerRef = useRef<number | null>(null)
+  const lastActivityRef = useRef<number>(Date.now())
+  const connectRef = useRef<() => void>(() => {})
+  const connectingWaitersRef = useRef<Array<(ok: boolean) => void>>([])
   const micRef = useRef<MicCaptureController | null>(null)
   const sseAbortRef = useRef<AbortController | null>(null)
   const playerRef = useRef<PcmStreamPlayer | null>(null)
@@ -352,6 +355,15 @@ export function useBasketSocket({
     [cancelPendingRafFlush, cleanupVoiceCapture, notifyStreamingListeners, scheduleStreamingFlush, syncAssistantMessage],
   )
 
+  const flushConnectingWaiters = useCallback((connected: boolean) => {
+    const waiters = connectingWaitersRef.current
+    if (waiters.length === 0) return
+    connectingWaitersRef.current = []
+    for (const resolve of waiters) {
+      resolve(connected)
+    }
+  }, [])
+
   const connect = useCallback(() => {
     if (!mountedRef.current) return
     if (reconnectTimerRef.current) {
@@ -366,7 +378,13 @@ export function useBasketSocket({
       return
     }
 
-    setConnectionState(reconnectAttemptRef.current > 0 ? 'reconnecting' : 'connecting')
+    setConnectionState((prev) =>
+      prev === 'disconnected' && reconnectAttemptRef.current >= 5
+        ? 'disconnected'
+        : reconnectAttemptRef.current > 0
+          ? 'reconnecting'
+          : 'connecting',
+    )
 
     try {
       const ws = new WebSocket(BASKET_WS_URL)
@@ -375,18 +393,28 @@ export function useBasketSocket({
 
       ws.onopen = () => {
         if (!mountedRef.current || wsRef.current !== ws) return
+        lastActivityRef.current = Date.now()
         reconnectAttemptRef.current = 0
         setConnectionState('connected')
+        flushConnectingWaiters(true)
         if (pingTimerRef.current) window.clearInterval(pingTimerRef.current)
         pingTimerRef.current = window.setInterval(() => {
-          if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'ping' }))
+          if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return
+          if (Date.now() - lastActivityRef.current > 50000) {
+            try {
+              ws.close(4000, 'Heartbeat timeout')
+            } catch {
+              // ignore close failure
+            }
+            return
           }
-        }, 25000)
+          ws.send(JSON.stringify({ type: 'ping' }))
+        }, 20000)
       }
 
       ws.onmessage = async (event: MessageEvent) => {
         if (!mountedRef.current || wsRef.current !== ws) return
+        lastActivityRef.current = Date.now()
         if (event.data instanceof ArrayBuffer) {
           if (acceptAudioRef.current) {
             playerRef.current?.enqueuePcm16(event.data)
@@ -418,6 +446,7 @@ export function useBasketSocket({
 
       ws.onclose = () => {
         if (!mountedRef.current || wsRef.current !== ws) return
+        flushConnectingWaiters(false)
         if (pingTimerRef.current) {
           window.clearInterval(pingTimerRef.current)
           pingTimerRef.current = null
@@ -437,22 +466,68 @@ export function useBasketSocket({
         }
         const attempt = reconnectAttemptRef.current + 1
         reconnectAttemptRef.current = attempt
-        setConnectionState(attempt <= 1 ? 'reconnecting' : 'disconnected')
-        const delayMs = Math.min(12000, 600 * Math.pow(1.75, Math.min(attempt - 1, 6)))
+        setConnectionState(attempt <= 4 ? 'reconnecting' : 'disconnected')
+        const delayMs = Math.min(8000, 500 * Math.pow(1.6, Math.min(attempt - 1, 5)))
         reconnectTimerRef.current = window.setTimeout(() => {
-          connect()
+          connectRef.current()
         }, delayMs)
       }
     } catch {
+      flushConnectingWaiters(false)
       setConnectionState('disconnected')
     }
-  }, [handleParsedEvent])
+  }, [cancelPendingRafFlush, cleanupVoiceCapture, flushConnectingWaiters, handleParsedEvent, notifyStreamingListeners, syncAssistantMessage])
+
+  connectRef.current = connect
+
+  const waitForSocketOpen = useCallback((timeoutMs = 1500): Promise<boolean> => {
+    const existing = wsRef.current
+    if (existing && existing.readyState === WebSocket.OPEN) {
+      return Promise.resolve(true)
+    }
+    if (!existing || existing.readyState === WebSocket.CLOSED || existing.readyState === WebSocket.CLOSING) {
+      connectRef.current()
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      const done = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timer)
+        resolve(ok)
+      }
+      const timer = window.setTimeout(() => {
+        connectingWaitersRef.current = connectingWaitersRef.current.filter((cb) => cb !== done)
+        done(wsRef.current?.readyState === WebSocket.OPEN)
+      }, timeoutMs)
+      connectingWaitersRef.current.push(done)
+    })
+  }, [])
 
   useEffect(() => {
     mountedRef.current = true
-    connect()
+    connectRef.current()
+
+    const onOnlineOrVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const cur = wsRef.current
+      if (!cur || cur.readyState === WebSocket.CLOSED || cur.readyState === WebSocket.CLOSING) {
+        reconnectAttemptRef.current = 0
+        connectRef.current()
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnlineOrVisible)
+      document.addEventListener('visibilitychange', onOnlineOrVisible)
+    }
+
     return () => {
       mountedRef.current = false
+      flushConnectingWaiters(false)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnlineOrVisible)
+        document.removeEventListener('visibilitychange', onOnlineOrVisible)
+      }
       if (reconnectTimerRef.current) {
         window.clearTimeout(reconnectTimerRef.current)
         reconnectTimerRef.current = null
@@ -468,7 +543,7 @@ export function useBasketSocket({
       activeWs?.close()
       playerRef.current?.dispose()
     }
-  }, [connect])
+  }, [flushConnectingWaiters])
 
   const sendText = useCallback(
     async (
@@ -574,7 +649,13 @@ export function useBasketSocket({
         },
       }
 
-      const ws = wsRef.current
+      let ws = wsRef.current
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        if (ws?.readyState === WebSocket.CONNECTING) {
+          await waitForSocketOpen(1200)
+          ws = wsRef.current
+        }
+      }
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(requestPayload))
         return
@@ -612,7 +693,7 @@ export function useBasketSocket({
         resetActiveTurnInFinally()
       }
     },
-    [handleParsedEvent, resetActiveTurnInFinally],
+    [handleParsedEvent, resetActiveTurnInFinally, waitForSocketOpen],
   )
 
   const sendAwaitUserAnswer = useCallback((answer: string) => {
@@ -653,10 +734,14 @@ export function useBasketSocket({
       history: ChatMessage[],
       settings: BasketSettings,
     ) => {
-      const ws = wsRef.current
+      let ws = wsRef.current
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        await waitForSocketOpen(1500)
+        ws = wsRef.current
+      }
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         callbacksRef.current.onNotifyError?.(
-          'Connect to Basket WebSocket to use live voice streaming.',
+          'Basket WebSocket is still connecting — retrying shortly.',
         )
         return
       }
@@ -729,6 +814,8 @@ export function useBasketSocket({
           JSON.stringify({
             type: 'start',
             application: 'quince',
+            prompt:
+              "You are Quince, an intelligent, private, local-first personal AI assistant on Windows powered by Basket. The user speaks to you directly about daily tasks, reminders, notes, desktop applications, Google Workspace, web research, and browser automation. Accurately transcribe the user's English speech verbatim, recognizing 'Quince' whenever addressed. Return only the exact words spoken without translating, summarizing, or inventing words.",
             mode: settings.rtsiEnabled ? 'rtsi' : 'auto',
             cloud: Boolean(settings.cloud),
             synthesize_speech: settings.synthesizeSpeech,
@@ -786,7 +873,7 @@ export function useBasketSocket({
         callbacksRef.current.onNotifyError?.(errMsg)
       }
     },
-    [cleanupVoiceCapture, resetActiveTurnInFinally],
+    [cleanupVoiceCapture, resetActiveTurnInFinally, waitForSocketOpen],
   )
 
   const stopVoice = useCallback(() => {

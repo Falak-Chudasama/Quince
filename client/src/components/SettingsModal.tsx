@@ -373,6 +373,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <kbd className="font-mono text-[11px]">Esc</kbd>
             </div>
             <div className="flex justify-between text-stone-600 dark:text-stone-300">
+              <span>Voice input (tap or hold)</span>
+              <kbd className="font-mono text-[11px]">Ctrl/Cmd + Q</kbd>
+            </div>
+            <div className="flex justify-between text-stone-600 dark:text-stone-300">
               <span>Quick search</span>
               <kbd className="font-mono text-[11px]">Ctrl/Cmd + K</kbd>
             </div>

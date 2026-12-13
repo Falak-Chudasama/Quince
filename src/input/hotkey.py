@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Callable
+from typing import Any, Callable
 import keyboard
 
 from src.logging_setup import get_logger
@@ -67,21 +67,47 @@ class PushToTalkHotkey:
     # EVENT HANDLING
     # ------------------------------------------------------------
 
+    def _is_record_key_event(self, event: Any) -> bool:
+        name = str(getattr(event, "name", "")).lower().strip()
+        if name == self._record_key:
+            return True
+        if self._record_key == "q":
+            # Windows sends ASCII DC1 ('\x11') or VK/scan_code 16 when Ctrl or CapsLock/IME is active
+            if name in ("\x11", "^q"):
+                return True
+            if getattr(event, "scan_code", None) == 16:
+                return True
+        return False
+
+    def _is_ctrl_pressed(self) -> bool:
+        try:
+            if keyboard.is_pressed("ctrl"):
+                return True
+        except Exception:
+            pass
+        for name in _CTRL_NAMES:
+            try:
+                if keyboard.is_pressed(name):
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _handle_event(self, event) -> None:
-        name = str(event.name).lower().strip()
+        name = str(getattr(event, "name", "")).lower().strip()
 
         if event.event_type == "down":
-            self._handle_key_down(name)
+            self._handle_key_down(event)
             return
 
         if event.event_type == "up":
-            self._handle_key_up(name)
+            self._handle_key_up(event, name)
 
-    def _handle_key_down(self, name: str) -> None:
-        if name != self._record_key or self._latched:
+    def _handle_key_down(self, event) -> None:
+        if self._latched or not self._is_record_key_event(event):
             return
 
-        if not keyboard.is_pressed("ctrl"):
+        if not self._is_ctrl_pressed():
             return
 
         self._latched = True
@@ -101,8 +127,8 @@ class PushToTalkHotkey:
 
         self._mode = "ignore"
 
-    def _handle_key_up(self, name: str) -> None:
-        if name not in ({self._record_key} | _CTRL_NAMES):
+    def _handle_key_up(self, event, name: str) -> None:
+        if not self._is_record_key_event(event) and name not in _CTRL_NAMES:
             return
 
         mode, self._mode = self._mode, None

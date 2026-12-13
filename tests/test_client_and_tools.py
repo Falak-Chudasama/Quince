@@ -238,3 +238,46 @@ def test_golden_baseline_tool_tree_preserved():
             f"required_arguments changed for {tool_id}"
         )
         assert live_tool.description.strip(), f"Empty description for {tool_id}"
+
+
+
+def test_push_to_talk_hotkey_handles_ctrl_q_variants():
+    from types import SimpleNamespace
+    from src.input.hotkey import PushToTalkHotkey
+
+    events = []
+    rec = False
+    hk = PushToTalkHotkey(
+        record_key="q",
+        on_should_start_recording=lambda: events.append("start"),
+        on_should_stop_recording=lambda: events.append("stop"),
+        on_should_interrupt_and_record=lambda: events.append("interrupt"),
+        is_pipeline_busy=lambda: False,
+        is_playback_active=lambda: False,
+        is_recording=lambda: rec,
+    )
+
+    with patch("src.input.hotkey.keyboard.is_pressed", side_effect=lambda k: k in ("ctrl", "left ctrl")):
+        for variant_name, scan in (("q", 16), ("\x11", 16), ("CapsQ", 16)):
+            events.clear()
+            rec = False
+            hk._handle_event(SimpleNamespace(event_type="down", name=variant_name, scan_code=scan))
+            assert events == ["start"]
+            rec = True
+            hk._handle_event(SimpleNamespace(event_type="up", name=variant_name, scan_code=scan))
+            assert events == ["start", "stop"]
+
+
+def test_basket_connection_closed_socket_and_bounded_backoff():
+    from src.config import BasketSettings
+    from src.transport.connection import BasketConnection
+
+    s = BasketSettings()
+    assert s.reconnect_max_delay <= 10.0
+
+    conn = BasketConnection(s)
+    assert conn.is_connected is False
+    conn._socket = MagicMock(close_code=None)
+    assert conn.is_connected is True
+    conn._socket = MagicMock(close_code=1012)
+    assert conn.is_connected is False

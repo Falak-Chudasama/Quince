@@ -49,12 +49,12 @@ class BasketSettings:
     ping_interval: int = field(default_factory=lambda: _env_int("WS_PING_INTERVAL", 20))
     ping_timeout: int = field(default_factory=lambda: _env_int("WS_PING_TIMEOUT", 20))
     max_size: int | None = field(default_factory=lambda: _env_int("WS_MAX_SIZE", None))
-    connect_timeout: float = field(default_factory=lambda: _env_float("WS_CONNECT_TIMEOUT", 8.0))
+    connect_timeout: float = field(default_factory=lambda: _env_float("WS_CONNECT_TIMEOUT", 4.0))
 
     reconnect: bool = field(default_factory=lambda: _env_bool("WS_RECONNECT", True))
     reconnect_initial_delay: float = field(default_factory=lambda: _env_float("WS_RECONNECT_INITIAL_DELAY", 1.0))
-    reconnect_max_delay: float = field(default_factory=lambda: _env_float("WS_RECONNECT_MAX_DELAY", 30.0))
-    reconnect_backoff_factor: float = field(default_factory=lambda: _env_float("WS_RECONNECT_BACKOFF", 2.0))
+    reconnect_max_delay: float = field(default_factory=lambda: _env_float("WS_RECONNECT_MAX_DELAY", 6.0))
+    reconnect_backoff_factor: float = field(default_factory=lambda: _env_float("WS_RECONNECT_BACKOFF", 1.6))
     reconnect_max_attempts: int = field(default_factory=lambda: _env_int("WS_RECONNECT_MAX_ATTEMPTS", 0))
 
 
@@ -108,7 +108,7 @@ class SttSettings:
     prompt: str | None = field(
         default_factory=lambda: _env_str(
             "STT_PROMPT",
-            "Your name is Quince, Transcribe the spoken audio accurately in English. Return only the words that were spoken. Do not translate, summarize, or invent words.",
+            "You are Quince, an intelligent, private, local-first personal AI assistant on Windows powered by Basket. The user speaks to you directly about daily tasks, reminders, notes, desktop applications, Google Workspace, web research, and browser automation. Accurately transcribe the user's English speech verbatim, recognizing 'Quince' whenever addressed. Return only the exact words spoken without translating, summarizing, or inventing words.",
         )
     )
     stream: bool = field(default_factory=lambda: _env_bool("STT_STREAM", True))
