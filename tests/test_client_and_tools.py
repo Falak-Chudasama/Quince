@@ -315,6 +315,37 @@ def test_win32_ll_hotkey_install_uninstall_and_stale_latch_recovery():
         assert hk._latched is False
         assert events == ["start", "stop"]
 
+    # Simulated Win32 WH_KEYBOARD_LL repeat storm when suppress_matched=True:
+    # Windows does NOT set GetAsyncKeyState(0x51) when WM_KEYDOWN is suppressed,
+    # so OS key-repeats must NOT flip/oscillate latch!
+    events2 = []
+    rec2 = False
+    hk2 = PushToTalkHotkey(
+        record_key="q",
+        on_should_start_recording=lambda: events2.append("start"),
+        on_should_stop_recording=lambda: events2.append("stop"),
+        on_should_interrupt_and_record=lambda: events2.append("interrupt"),
+        is_pipeline_busy=lambda: False,
+        is_playback_active=lambda: False,
+        is_recording=lambda: rec2,
+        suppress_matched=True,
+    )
+    with (
+        patch("src.input.hotkey.PushToTalkHotkey._win32_ctrl_down", return_value=True),
+        patch("src.input.hotkey.PushToTalkHotkey._win32_vk_down", return_value=False),
+    ):
+        assert hk2._process_win32_key_event(0x0100, 0x51, 16) is True
+        rec2 = True
+        assert events2 == ["start"]
+        for _ in range(5):
+            assert hk2._process_win32_key_event(0x0100, 0x51, 16) is True
+        assert events2 == ["start"]
+        assert hk2._latched is True
+        assert hk2._process_win32_key_event(0x0101, 0x51, 16) is True
+        rec2 = False
+        assert events2 == ["start", "stop"]
+        assert hk2._latched is False
+
 
 @pytest.mark.asyncio
 async def test_quince_http_ptt_endpoints():
@@ -352,3 +383,119 @@ async def test_quince_http_ptt_endpoints():
     finally:
         client._shutdown.set()
         await asyncio.wait_for(task, timeout=3.0)
+
+
+def test_sticky_headphone_tracker_sticks_to_first_and_falls_back():
+    from src.audio.devices import StickyHeadphoneTracker, is_headphone_device_name
+
+    assert is_headphone_device_name("Headphones (OnePlus Nord Buds 3r)") is True
+    assert is_headphone_device_name("Speakers (Realtek(R) Audio)") is False
+    assert is_headphone_device_name("Microphone Array (Realtek(R) Audio)") is False
+
+    tracker = StickyHeadphoneTracker()
+
+    builtin_only = [
+        {"direction": "output", "name": "Speakers (Realtek(R) Audio)", "state": "active"},
+        {"direction": "input", "name": "Microphone Array (Realtek(R) Audio)", "state": "active"},
+    ]
+    tracker.sync_group_if_none(builtin_only)
+    assert tracker.select_target_name(flow="output", configured_spec="auto", host_api="Windows WASAPI", live_endpoints=builtin_only) is None
+    assert tracker.select_target_name(flow="input", configured_spec="auto", host_api="Windows WASAPI", live_endpoints=builtin_only) is None
+
+    first_connected = [
+        {"direction": "output", "name": "Speakers (Realtek(R) Audio)", "state": "active"},
+        {"direction": "output", "name": "Headphones (OnePlus Nord Buds 3r)", "state": "active"},
+        {"direction": "input", "name": "Microphone Array (Realtek(R) Audio)", "state": "active"},
+        {"direction": "input", "name": "Headset (OnePlus Nord Buds 3r)", "state": "active"},
+    ]
+    tracker.sync_group_if_none(first_connected)
+    assert tracker.select_target_name(flow="output", configured_spec="auto", host_api="Windows WASAPI", live_endpoints=first_connected) == "Headphones (OnePlus Nord Buds 3r)"
+    assert tracker.select_target_name(flow="input", configured_spec="auto", host_api="Windows WASAPI", live_endpoints=first_connected) == "Headset (OnePlus Nord Buds 3r)"
+
+    # Even if a 2nd headphone appears FIRST in enumeration, Quince must stick to the 1st headphone
+    two_headphones = [
+        {"direction": "output", "name": "Headphones (Sony WH-1000XM5)", "state": "active"},
+        {"direction": "output", "name": "Headphones (OnePlus Nord Buds 3r)", "state": "active"},
+        {"direction": "input", "name": "Headset (Sony WH-1000XM5)", "state": "active"},
+        {"direction": "input", "name": "Headset (OnePlus Nord Buds 3r)", "state": "active"},
+    ]
+    tracker.sync_group_if_none(two_headphones)
+    assert tracker.select_target_name(flow="output", configured_spec="auto", host_api="Windows WASAPI", live_endpoints=two_headphones) == "Headphones (OnePlus Nord Buds 3r)"
+    assert tracker.select_target_name(flow="input", configured_spec="auto", host_api="Windows WASAPI", live_endpoints=two_headphones) == "Headset (OnePlus Nord Buds 3r)"
+
+    # Once the 1st headphone disconnects, automatically fall over to the remaining headphone
+    second_only = [
+        {"direction": "output", "name": "Headphones (Sony WH-1000XM5)", "state": "active"},
+        {"direction": "input", "name": "Headset (Sony WH-1000XM5)", "state": "active"},
+    ]
+    tracker.sync_group_if_none(second_only)
+    assert tracker.select_target_name(flow="output", configured_spec="auto", host_api="Windows WASAPI", live_endpoints=second_only) == "Headphones (Sony WH-1000XM5)"
+    assert tracker.select_target_name(flow="input", configured_spec="auto", host_api="Windows WASAPI", live_endpoints=second_only) == "Headset (Sony WH-1000XM5)"
+
+    # Once all headphones disconnect, fall back to system default (None)
+    tracker.sync_group_if_none(builtin_only)
+    assert tracker.select_target_name(flow="output", configured_spec="auto", host_api="Windows WASAPI", live_endpoints=builtin_only) is None
+    assert tracker.select_target_name(flow="input", configured_spec="auto", host_api="Windows WASAPI", live_endpoints=builtin_only) is None
+
+
+@pytest.mark.asyncio
+async def test_watchdog_closes_both_streams_before_refreshing_portaudio(monkeypatch):
+    import asyncio
+    from src.audio import watchdog
+    from src.config import AudioSettings
+
+    calls: list[str] = []
+
+    class FakeMic:
+        def device_still_valid(self):
+            return True
+
+        def target_device_changed(self, _eps):
+            return True
+
+        def close(self):
+            calls.append("mic.close")
+
+        def open(self):
+            calls.append("mic.open")
+
+    class FakePlayer:
+        def __init__(self):
+            import threading
+
+            self._closed = threading.Event()
+            self._interrupted = threading.Event()
+
+        def device_still_valid(self):
+            return True
+
+        def target_device_changed(self, _eps):
+            return False
+
+        def close(self):
+            calls.append("player.close")
+
+        def open(self):
+            calls.append("player.open")
+
+    stop = asyncio.Event()
+
+    def fake_refresh():
+        calls.append("refresh")
+        stop.set()
+
+    monkeypatch.setattr(watchdog, "get_live_audio_endpoints", lambda: [])
+    monkeypatch.setattr(watchdog, "refresh_portaudio_devices", fake_refresh)
+
+    await watchdog.run_device_watchdog(
+        FakeMic(),
+        FakePlayer(),
+        AudioSettings(device_watchdog_interval=0.01),
+        stop,
+        is_busy_fn=lambda: False,
+    )
+
+    assert calls.index("player.close") < calls.index("refresh")
+    assert calls.index("mic.close") < calls.index("refresh")
+    assert "mic.open" in calls
+    assert "player.open" in calls

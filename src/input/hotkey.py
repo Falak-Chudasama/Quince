@@ -78,6 +78,7 @@ class PushToTalkHotkey:
         self._suppress_matched = suppress_matched
 
         self._latched = False
+        self._suppressed_down = False
         self._mode: str | None = None
         self._hooked = False
         self._state_lock = threading.Lock()
@@ -198,38 +199,11 @@ class PushToTalkHotkey:
                 suppress = False
                 if nCode >= 0 and lParam:
                     kb = _KBDLLHOOKSTRUCT.from_address(lParam)
-                    vk = int(kb.vkCode)
-                    scan = int(kb.scanCode)
-                    is_down = wParam in (_WM_KEYDOWN, _WM_SYSKEYDOWN)
-                    is_up = wParam in (_WM_KEYUP, _WM_SYSKEYUP)
-
-                    should_suppress = (
-                        bool(self._suppress_matched())
-                        if callable(self._suppress_matched)
-                        else bool(self._suppress_matched)
+                    suppress = self._process_win32_key_event(
+                        wParam,
+                        int(kb.vkCode),
+                        int(kb.scanCode),
                     )
-                    if is_down:
-                        # Heal stale latch if hardware keys were released off-hook (e.g. UAC desktop)
-                        if self._latched and (
-                            not self._win32_ctrl_down() or not self._win32_vk_down(self._target_vk)
-                        ):
-                            self._release_latch()
-
-                        if self._is_win32_record_vk(vk, scan) and not self._latched:
-                            if self._win32_ctrl_down():
-                                self._trigger_down()
-                                if should_suppress:
-                                    suppress = True
-                        elif should_suppress and self._latched and self._is_win32_record_vk(vk, scan):
-                            # Suppress OS key-repeat while holding Ctrl+Q
-                            suppress = True
-                    elif is_up:
-                        if self._is_win32_record_vk(vk, scan) or vk in _VK_CTRL_SET:
-                            was_latched = self._latched
-                            self._release_latch()
-                            if was_latched and should_suppress and self._is_win32_record_vk(vk, scan):
-                                suppress = True
-
                 if suppress:
                     return 1
                 return int(user32.CallNextHookEx(hhook_holder[0], nCode, wParam, lParam))
@@ -270,6 +244,46 @@ class PushToTalkHotkey:
         self._win32_thread.start()
         self._win32_ready.wait(timeout=3.0)
         return self._win32_ok
+
+    def _process_win32_key_event(self, wparam: int, vk: int, scan: int) -> bool:
+        """
+        Process a Win32 WH_KEYBOARD_LL event and return True if the OS keystroke
+        should be suppressed. Note: when WM_KEYDOWN for the record key is suppressed,
+        Windows does not mark GetAsyncKeyState(record_vk) as pressed — so never heal
+        by polling GetAsyncKeyState(record_vk) while latched.
+        """
+        is_down = wparam in (_WM_KEYDOWN, _WM_SYSKEYDOWN)
+        is_up = wparam in (_WM_KEYUP, _WM_SYSKEYUP)
+        is_rec = self._is_win32_record_vk(vk, scan)
+        should_suppress = (
+            bool(self._suppress_matched())
+            if callable(self._suppress_matched)
+            else bool(self._suppress_matched)
+        )
+
+        if is_down:
+            if self._latched and not self._win32_ctrl_down():
+                self._release_latch()
+                self._suppressed_down = False
+
+            if is_rec:
+                if self._latched:
+                    return bool(self._suppressed_down or should_suppress)
+                if self._win32_ctrl_down():
+                    self._suppressed_down = bool(should_suppress)
+                    self._trigger_down()
+                    return self._suppressed_down
+            return False
+
+        if is_up:
+            if is_rec or vk in _VK_CTRL_SET:
+                was_latched = self._latched
+                was_suppressed = self._suppressed_down
+                self._release_latch()
+                self._suppressed_down = False
+                if was_latched and (was_suppressed or should_suppress) and is_rec:
+                    return True
+        return False
 
     def _is_win32_record_vk(self, vk: int, scan: int) -> bool:
         if vk == self._target_vk:

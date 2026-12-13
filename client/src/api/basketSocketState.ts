@@ -62,6 +62,16 @@ export type TurnAction =
   | {
       type: 'turn_reset'
     }
+  | {
+      type: 'remote_activity'
+      phase: TurnPhase
+      conversationId?: string | null
+      assistantMessageId?: string | null
+      userText?: string
+      delta?: string
+      status?: string
+      error?: string
+    }
 
 function completeRunningSteps(steps: RtsiStep[]): RtsiStep[] {
   return steps.map((step) =>
@@ -129,6 +139,85 @@ export function turnRuntimeReducer(
               )
             : completeRunningSteps(state.rtsiSteps),
       }
+
+    case 'remote_activity': {
+      if (action.phase === 'listening') {
+        return {
+          phase: 'listening',
+          turnMode: 'voice',
+          rtsiActive: false,
+          activeConversationId: action.conversationId ?? state.activeConversationId,
+          activeAssistantMessageId: action.assistantMessageId ?? state.activeAssistantMessageId,
+          transcriptPreview: '',
+          assistantBuffer: '',
+          rtsiSteps: [],
+          spokenPhrases: [],
+          awaitUser: null,
+          lastError: null,
+        }
+      }
+
+      if (action.phase === 'idle') {
+        return {
+          ...state,
+          phase: 'idle',
+          rtsiActive: false,
+          transcriptPreview: '',
+          awaitUser: null,
+          rtsiSteps: completeRunningSteps(state.rtsiSteps),
+          lastError: action.error
+            ? { code: 'remote_turn_failed', message: action.error }
+            : state.lastError,
+        }
+      }
+
+      let nextSteps = state.rtsiSteps
+      if (action.phase === 'rtsi') {
+        const status = (action.status || '').trim()
+        nextSteps = [...state.rtsiSteps]
+        if (nextSteps.length === 0) {
+          nextSteps.push({
+            id: createId('step'),
+            timestamp: Date.now(),
+            kind: 'session',
+            label: 'Browser agent engaged',
+            detail: status || 'Inspecting page state & tools',
+            status: 'running',
+          })
+        } else if (status) {
+          const lastIdx = nextSteps.length - 1
+          if (nextSteps[lastIdx].status === 'running') {
+            nextSteps[lastIdx] = { ...nextSteps[lastIdx], detail: status }
+          } else {
+            nextSteps.push({
+              id: createId('step'),
+              timestamp: Date.now(),
+              kind: 'tool',
+              label: 'RTSI',
+              detail: status,
+              status: 'running',
+            })
+          }
+        }
+      } else if (action.phase === 'speaking') {
+        nextSteps = completeRunningSteps(state.rtsiSteps)
+      }
+
+      return {
+        ...state,
+        phase: action.phase,
+        turnMode: 'voice',
+        rtsiActive: action.phase === 'rtsi' || action.phase === 'awaiting_user',
+        activeConversationId: action.conversationId ?? state.activeConversationId,
+        activeAssistantMessageId: action.assistantMessageId ?? state.activeAssistantMessageId,
+        transcriptPreview:
+          action.userText !== undefined ? action.userText : state.transcriptPreview,
+        assistantBuffer: action.delta
+          ? state.assistantBuffer + action.delta
+          : state.assistantBuffer,
+        rtsiSteps: nextSteps,
+      }
+    }
 
     case 'ws_event': {
       const { type, data } = action.event

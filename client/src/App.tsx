@@ -16,7 +16,7 @@ import {
   updateQuinceSharedState,
 } from './api/basket'
 import { useToast } from './context/ToastContext'
-import { isEditableElement } from './lib/utils'
+import { createId, isEditableElement } from './lib/utils'
 import { Sidebar } from './components/Sidebar'
 import { Navbar } from './components/Navbar'
 import { WelcomeEmptyState } from './components/WelcomeEmptyState'
@@ -46,6 +46,7 @@ export const App: React.FC = () => {
     hydrateFromServer,
     applyRemoteConversation,
     applyRemoteDeletion,
+    revertRemoteTurnPlaceholders,
   } = useConversations()
 
   const [googleStatus, setGoogleStatus] = useState<GoogleWorkspaceStatus | null>(null)
@@ -56,6 +57,53 @@ export const App: React.FC = () => {
     const gs = await fetchGoogleWorkspaceStatus()
     if (gs) setGoogleStatus(gs)
   }, [])
+
+  const ensureRemoteTurnTarget = useCallback(
+    (chatId?: string | null) => {
+      const targetConv =
+        (chatId ? conversations.find((c) => c.id === chatId) : null) ??
+        activeConversation ??
+        null
+      const conv = targetConv ?? ensureConversation('Voice Session')
+      if (targetConv && targetConv.id !== activeId) {
+        setActiveId(targetConv.id, false)
+      }
+      const userMessageId = createId('msg')
+      const assistantMessageId = createId('msg')
+      const now = Date.now()
+      appendMessage(conv.id, {
+        id: userMessageId,
+        role: 'user',
+        content: 'Listening...',
+        createdAt: now,
+        metadata: { fromVoice: true },
+      })
+      appendMessage(conv.id, {
+        id: assistantMessageId,
+        role: 'assistant',
+        content: '',
+        createdAt: now + 1,
+        isStreaming: true,
+        rtsiSteps: [],
+        spokenPhrases: [],
+        metadata: { model: settings.model || undefined },
+      })
+      return {
+        conversationId: conv.id,
+        userMessageId,
+        assistantMessageId,
+      }
+    },
+    [
+      activeConversation,
+      activeId,
+      appendMessage,
+      conversations,
+      ensureConversation,
+      setActiveId,
+      settings.model,
+    ],
+  )
 
   const {
     connectionState,
@@ -97,6 +145,8 @@ export const App: React.FC = () => {
     onRemoteConversationDeleted: ({ chat_id, active_chat_id }) => {
       applyRemoteDeletion(chat_id, active_chat_id)
     },
+    onEnsureRemoteTurnTarget: ensureRemoteTurnTarget,
+    onRevertRemoteTurnPlaceholders: revertRemoteTurnPlaceholders,
   })
 
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>

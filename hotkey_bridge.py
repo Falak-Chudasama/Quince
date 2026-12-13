@@ -92,9 +92,13 @@ class UniversalHotkeyBridge:
 
     def _enqueue(self, action: str) -> None:
         if action == "start":
+            if self._recording:
+                return
             self._recording = True
             self._busy = True
         elif action == "stop":
+            if not self._recording:
+                return
             self._recording = False
             self._busy = False
         self._queue.put(action)

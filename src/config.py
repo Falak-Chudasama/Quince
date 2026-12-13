@@ -99,7 +99,7 @@ class AudioSettings:
     input_gain: float = field(default_factory=lambda: _env_float("AUDIO_INPUT_GAIN", 1.0))
 
     device_watchdog_interval: float = field(
-        default_factory=lambda: _env_float("AUDIO_DEVICE_WATCHDOG_INTERVAL", 5.0)
+        default_factory=lambda: _env_float("AUDIO_DEVICE_WATCHDOG_INTERVAL", 2.0)
     )
 
 

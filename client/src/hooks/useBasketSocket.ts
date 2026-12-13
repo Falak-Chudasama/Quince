@@ -5,6 +5,7 @@ import {
   Conversation,
   IntegrationAuthAlert,
   SocketConnectionState,
+  TurnPhase,
 } from '../types/chat'
 import { BASKET_WS_URL } from '../api/config'
 import { streamTextChatSse } from '../api/basket'
@@ -41,6 +42,12 @@ interface UseBasketSocketOptions {
     source?: string
   }) => void
   onRemoteConversationDeleted?: (payload: { chat_id: string; active_chat_id?: string | null }) => void
+  onEnsureRemoteTurnTarget?: (chatId?: string | null) => {
+    conversationId: string
+    userMessageId: string
+    assistantMessageId: string
+  } | null
+  onRevertRemoteTurnPlaceholders?: (conversationId: string, messageIds: string[]) => void
 }
 
 export function useBasketSocket({
@@ -51,6 +58,8 @@ export function useBasketSocket({
   onRemoteStateUpdated,
   onRemoteConversationUpdated,
   onRemoteConversationDeleted,
+  onEnsureRemoteTurnTarget,
+  onRevertRemoteTurnPlaceholders,
 }: UseBasketSocketOptions) {
   const [connectionState, setConnectionState] =
     useState<SocketConnectionState>('connecting')
@@ -69,6 +78,8 @@ export function useBasketSocket({
     onRemoteStateUpdated,
     onRemoteConversationUpdated,
     onRemoteConversationDeleted,
+    onEnsureRemoteTurnTarget,
+    onRevertRemoteTurnPlaceholders,
   })
   callbacksRef.current = {
     onAppendMessage,
@@ -78,6 +89,8 @@ export function useBasketSocket({
     onRemoteStateUpdated,
     onRemoteConversationUpdated,
     onRemoteConversationDeleted,
+    onEnsureRemoteTurnTarget,
+    onRevertRemoteTurnPlaceholders,
   }
 
   const wsRef = useRef<WebSocket | null>(null)
@@ -104,6 +117,12 @@ export function useBasketSocket({
     userMessageId: string | null
     assistantMessageId: string
     awaitingReply: boolean
+    gotTranscript: boolean
+  } | null>(null)
+  const remoteNativeTurnRef = useRef<{
+    conversationId: string
+    userMessageId: string
+    assistantMessageId: string
     gotTranscript: boolean
   } | null>(null)
   const mountedRef = useRef(true)
@@ -255,6 +274,16 @@ export function useBasketSocket({
           active_chat_id?: string | null
           source?: string
         }
+        const nativeTarget = remoteNativeTurnRef.current
+        if (nativeTarget) {
+          cancelPendingRafFlush()
+          notifyStreamingListeners(null)
+          callbacksRef.current.onRevertRemoteTurnPlaceholders?.(nativeTarget.conversationId, [
+            nativeTarget.userMessageId,
+            nativeTarget.assistantMessageId,
+          ])
+          remoteNativeTurnRef.current = null
+        }
         if (d.conversation) {
           callbacksRef.current.onRemoteConversationUpdated?.({
             conversation: d.conversation,
@@ -276,7 +305,101 @@ export function useBasketSocket({
         return
       }
 
-      if (evt.type === 'quince.turn_activity') {
+      if (evt.type === 'quince.turn_activity' && evt.data && typeof evt.data === 'object') {
+        const d = evt.data as {
+          phase?: string
+          chat_id?: string | null
+          user_text?: string
+          delta?: string
+          status?: string
+          stopped?: boolean
+          error?: string
+        }
+        const phase = (d.phase || 'idle') as TurnPhase
+        // Ignore remote notifications if this tab is actively driving its own local turn
+        if (voiceTurnTargetRef.current || (prev.phase !== 'idle' && !remoteNativeTurnRef.current)) {
+          return
+        }
+
+        if (phase === 'idle') {
+          const nativeTarget = remoteNativeTurnRef.current
+          cancelPendingRafFlush()
+          notifyStreamingListeners(null)
+          if (nativeTarget) {
+            remoteNativeTurnRef.current = null
+            if (d.stopped && prev.assistantBuffer.trim()) {
+              syncAssistantMessage(prev, false, { stopped: true })
+            } else {
+              callbacksRef.current.onRevertRemoteTurnPlaceholders?.(nativeTarget.conversationId, [
+                nativeTarget.userMessageId,
+                nativeTarget.assistantMessageId,
+              ])
+            }
+          }
+          if (d.error) {
+            callbacksRef.current.onNotifyError?.(d.error)
+          }
+          const idleAction = {
+            type: 'remote_activity' as const,
+            phase: 'idle' as const,
+            error: d.error,
+          }
+          turnStateRef.current = turnRuntimeReducer(turnStateRef.current, idleAction)
+          dispatch(idleAction)
+          return
+        }
+
+        let target = remoteNativeTurnRef.current
+        if (!target) {
+          const created = callbacksRef.current.onEnsureRemoteTurnTarget?.(d.chat_id ?? null)
+          if (!created) return
+          target = {
+            conversationId: created.conversationId,
+            userMessageId: created.userMessageId,
+            assistantMessageId: created.assistantMessageId,
+            gotTranscript: false,
+          }
+          remoteNativeTurnRef.current = target
+        }
+
+        if (d.user_text && d.user_text.trim() && !target.gotTranscript) {
+          target.gotTranscript = true
+          const transcript = d.user_text.trim()
+          callbacksRef.current.onUpdateMessage(
+            target.conversationId,
+            target.userMessageId,
+            (m) => ({
+              ...m,
+              content: transcript,
+            }),
+          )
+        }
+
+        const action = {
+          type: 'remote_activity' as const,
+          phase,
+          conversationId: target.conversationId,
+          assistantMessageId: target.assistantMessageId,
+          userText: d.user_text,
+          delta: d.delta,
+          status: d.status,
+        }
+        const next = turnRuntimeReducer(turnStateRef.current, action)
+        turnStateRef.current = next
+
+        if (d.delta) {
+          scheduleStreamingFlush(target.assistantMessageId, next.assistantBuffer)
+        }
+        if (
+          !d.delta ||
+          prev.phase !== next.phase ||
+          prev.rtsiActive !== next.rtsiActive
+        ) {
+          dispatch(action)
+        }
+        if (phase === 'rtsi' || phase === 'speaking') {
+          syncAssistantMessage(next, true)
+        }
         return
       }
 
@@ -515,6 +638,7 @@ export function useBasketSocket({
           dispatch({ type: 'ws_disconnected' })
           syncAssistantMessage(next, false, { error: 'Connection lost' })
           voiceTurnTargetRef.current = null
+          remoteNativeTurnRef.current = null
         } else {
           cleanupVoiceCapture(true)
         }

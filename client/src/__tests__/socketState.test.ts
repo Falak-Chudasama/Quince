@@ -269,4 +269,61 @@ describe('turnRuntimeReducer', () => {
     })
     expect(state.phase).toBe('idle')
   })
+
+  it('handles remote_activity phases for desktop Ctrl+Q sync cleanly', () => {
+    let state = turnRuntimeReducer(INITIAL_TURN_STATE, {
+      type: 'remote_activity',
+      phase: 'listening',
+      conversationId: 'chat_remote',
+      assistantMessageId: 'msg_remote_a',
+    })
+    expect(state.phase).toBe('listening')
+    expect(state.turnMode).toBe('voice')
+    expect(state.activeConversationId).toBe('chat_remote')
+
+    state = turnRuntimeReducer(state, {
+      type: 'remote_activity',
+      phase: 'transcribing',
+    })
+    expect(state.phase).toBe('transcribing')
+
+    state = turnRuntimeReducer(state, {
+      type: 'remote_activity',
+      phase: 'thinking',
+      userText: 'Open Amazon',
+    })
+    expect(state.phase).toBe('thinking')
+    expect(state.transcriptPreview).toBe('Open Amazon')
+
+    state = turnRuntimeReducer(state, {
+      type: 'remote_activity',
+      phase: 'rtsi',
+      status: 'Opening amazon.in',
+    })
+    expect(state.phase).toBe('rtsi')
+    expect(state.rtsiActive).toBe(true)
+    expect(state.rtsiSteps[0]?.detail).toBe('Opening amazon.in')
+
+    state = turnRuntimeReducer(state, {
+      type: 'remote_activity',
+      phase: 'thinking',
+      delta: 'Done',
+    })
+    expect(state.phase).toBe('thinking')
+    expect(state.assistantBuffer).toBe('Done')
+
+    state = turnRuntimeReducer(state, {
+      type: 'remote_activity',
+      phase: 'speaking',
+    })
+    expect(state.phase).toBe('speaking')
+    expect(state.rtsiActive).toBe(false)
+    expect(state.rtsiSteps[0]?.status).toBe('completed')
+
+    state = turnRuntimeReducer(state, {
+      type: 'remote_activity',
+      phase: 'idle',
+    })
+    expect(state.phase).toBe('idle')
+  })
 })

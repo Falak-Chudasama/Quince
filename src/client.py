@@ -552,7 +552,13 @@ class QuinceClient:
         self.status.set(turn="idle", connection="connecting")
 
         watchdog_task = asyncio.create_task(
-            run_device_watchdog(self.microphone, self.player, self._settings.audio, self._shutdown)
+            run_device_watchdog(
+                self.microphone,
+                self.player,
+                self._settings.audio,
+                self._shutdown,
+                is_busy_fn=lambda: self._recording.is_set() or self._playback_active.is_set(),
+            )
         )
 
         try:

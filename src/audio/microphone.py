@@ -3,9 +3,15 @@ from __future__ import annotations
 import queue
 import threading
 
+from typing import Any
+
 import sounddevice as sd
 
-from src.audio.devices import device_still_matches, resolve_input_device
+from src.audio.devices import (
+    device_still_matches,
+    is_auto_device_spec,
+    shared_headphone_tracker,
+)
 from src.config import AudioSettings
 from src.errors import AudioStreamError
 from src.logging_setup import get_logger
@@ -34,6 +40,7 @@ class Microphone:
         self._enabled = threading.Event()
         self._stream: sd.RawInputStream | None = None
         self._device_index: int | None = None
+        self._active_device_name: str | None = None
 
         self._wasapi_settings = None
 
@@ -53,10 +60,11 @@ class Microphone:
     def open(self) -> None:
         host_api = self._settings.input_host_api or self._settings.host_api
 
-        self._device_index = resolve_input_device(
-            self._settings.input_device,
-            self._settings.fallback_to_default_on_missing,
-            host_api,
+        self._device_index, self._active_device_name = shared_headphone_tracker.resolve_index_for_auto(
+            flow="input",
+            configured_spec=self._settings.input_device,
+            host_api=host_api,
+            fallback_to_default=self._settings.fallback_to_default_on_missing,
         )
 
         self._wasapi_settings = self._make_wasapi_settings()
@@ -108,6 +116,7 @@ class Microphone:
                 self._stream = sd.RawInputStream(**kwargs)
                 self._stream.start()
                 self._device_index = None
+                self._active_device_name = None
                 stream_opened = True
                 logger.info("Microphone opened on system default input device.")
             except Exception as exc:
@@ -186,11 +195,30 @@ class Microphone:
 
     def device_still_valid(self) -> bool:
         host_api = self._settings.input_host_api or self._settings.host_api
+        name_check = (
+            self._active_device_name
+            if is_auto_device_spec(self._settings.input_device)
+            else self._settings.input_device
+        )
         return device_still_matches(
             self._device_index,
-            self._settings.input_device,
+            name_check,
             host_api,
         )
+
+    def target_device_changed(self, live_endpoints: list[dict[str, Any]] | None) -> bool:
+        if not is_auto_device_spec(self._settings.input_device):
+            return False
+        host_api = self._settings.input_host_api or self._settings.host_api
+        desired = shared_headphone_tracker.select_target_name(
+            flow="input",
+            configured_spec=self._settings.input_device,
+            host_api=host_api,
+            live_endpoints=live_endpoints,
+        )
+        cur_low = (self._active_device_name or "").strip().lower()
+        des_low = (desired or "").strip().lower()
+        return cur_low != des_low
 
     def reopen(self) -> None:
         logger.warning("Reopening microphone stream (device changed or dropped).")

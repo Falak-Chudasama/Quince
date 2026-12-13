@@ -3,9 +3,15 @@ from __future__ import annotations
 import queue
 import threading
 
+from typing import Any
+
 import sounddevice as sd
 
-from src.audio.devices import device_still_matches, resolve_output_device
+from src.audio.devices import (
+    device_still_matches,
+    is_auto_device_spec,
+    shared_headphone_tracker,
+)
 from src.config import AudioSettings, TtsSettings
 from src.errors import AudioStreamError
 from src.logging_setup import get_logger
@@ -38,6 +44,7 @@ class PCMPlayer:
 
         self._stream: sd.RawOutputStream | None = None
         self._device_index: int | None = None
+        self._active_device_name: str | None = None
         self._wasapi_settings = None
 
     def _make_wasapi_settings(self):
@@ -56,10 +63,11 @@ class PCMPlayer:
     def open(self) -> None:
         host_api = self._audio_settings.output_host_api or self._audio_settings.host_api
 
-        self._device_index = resolve_output_device(
-            self._audio_settings.output_device,
-            self._audio_settings.fallback_to_default_on_missing,
-            host_api,
+        self._device_index, self._active_device_name = shared_headphone_tracker.resolve_index_for_auto(
+            flow="output",
+            configured_spec=self._audio_settings.output_device,
+            host_api=host_api,
+            fallback_to_default=self._audio_settings.fallback_to_default_on_missing,
         )
 
         self._wasapi_settings = self._make_wasapi_settings()
@@ -111,6 +119,7 @@ class PCMPlayer:
                 self._stream = sd.RawOutputStream(**kwargs)
                 self._stream.start()
                 self._device_index = None
+                self._active_device_name = None
                 stream_opened = True
                 logger.info("TTS playback opened on system default output device.")
             except Exception as exc:
@@ -230,11 +239,30 @@ class PCMPlayer:
 
     def device_still_valid(self) -> bool:
         host_api = self._audio_settings.output_host_api or self._audio_settings.host_api
+        name_check = (
+            self._active_device_name
+            if is_auto_device_spec(self._audio_settings.output_device)
+            else self._audio_settings.output_device
+        )
         return device_still_matches(
             self._device_index,
-            self._audio_settings.output_device,
+            name_check,
             host_api,
         )
+
+    def target_device_changed(self, live_endpoints: list[dict[str, Any]] | None) -> bool:
+        if not is_auto_device_spec(self._audio_settings.output_device):
+            return False
+        host_api = self._audio_settings.output_host_api or self._audio_settings.host_api
+        desired = shared_headphone_tracker.select_target_name(
+            flow="output",
+            configured_spec=self._audio_settings.output_device,
+            host_api=host_api,
+            live_endpoints=live_endpoints,
+        )
+        cur_low = (self._active_device_name or "").strip().lower()
+        des_low = (desired or "").strip().lower()
+        return cur_low != des_low
 
     def reopen(self) -> None:
         logger.warning("Reopening TTS playback stream (device changed or dropped).")

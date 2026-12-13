@@ -436,6 +436,37 @@ export function useConversations() {
     [],
   )
 
+  const revertRemoteTurnPlaceholders = useCallback(
+    (conversationId: string, messageIds: string[]) => {
+      if (!conversationId || messageIds.length === 0) return
+      const idSet = new Set(messageIds)
+      if (draftRef.current && draftRef.current.id === conversationId) {
+        const nextMessages = draftRef.current.messages.filter((m) => !idSet.has(m.id))
+        if (nextMessages.length === 0) {
+          draftRef.current = null
+          setDraftConversation(null)
+        } else {
+          const updatedDraft = { ...draftRef.current, messages: nextMessages }
+          draftRef.current = updatedDraft
+          setDraftConversation(updatedDraft)
+        }
+        return
+      }
+      setConversations((prev) =>
+        prev.map((conv) => {
+          if (conv.id !== conversationId) return conv
+          const nextMessages = conv.messages.filter((m) => !idSet.has(m.id))
+          if (nextMessages.length === conv.messages.length) return conv
+          return {
+            ...conv,
+            messages: nextMessages,
+          }
+        }),
+      )
+    },
+    [],
+  )
+
   return {
     conversations,
     groupedConversations,
@@ -454,5 +485,6 @@ export function useConversations() {
     hydrateFromServer,
     applyRemoteConversation,
     applyRemoteDeletion,
+    revertRemoteTurnPlaceholders,
   }
 }
