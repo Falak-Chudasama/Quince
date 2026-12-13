@@ -281,3 +281,74 @@ def test_basket_connection_closed_socket_and_bounded_backoff():
     assert conn.is_connected is True
     conn._socket = MagicMock(close_code=1012)
     assert conn.is_connected is False
+
+
+def test_win32_ll_hotkey_install_uninstall_and_stale_latch_recovery():
+    from types import SimpleNamespace
+    from src.input.hotkey import PushToTalkHotkey
+
+    events = []
+    rec = False
+    hk = PushToTalkHotkey(
+        record_key="q",
+        on_should_start_recording=lambda: events.append("start"),
+        on_should_stop_recording=lambda: events.append("stop"),
+        on_should_interrupt_and_record=lambda: events.append("interrupt"),
+        is_pipeline_busy=lambda: False,
+        is_playback_active=lambda: False,
+        is_recording=lambda: rec,
+        suppress_matched=True,
+    )
+    hk.install()
+    assert hk._hooked is True
+    assert hk._win32_ok is True
+    hk.uninstall()
+    assert hk._hooked is False
+
+    # Simulated press then stale latch healed via _release_latch()
+    with patch("src.input.hotkey.PushToTalkHotkey._win32_ctrl_down", return_value=True):
+        hk._handle_event(SimpleNamespace(event_type="down", name="q", scan_code=16, vk_code=0x51))
+        assert hk._latched is True
+        assert events == ["start"]
+        rec = True
+        hk._release_latch()
+        assert hk._latched is False
+        assert events == ["start", "stop"]
+
+
+@pytest.mark.asyncio
+async def test_quince_http_ptt_endpoints():
+    import asyncio
+    import socket
+    import urllib.request
+    from run import run_http_server
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    client = _make_test_client()
+    client._loop = asyncio.get_running_loop()
+    task = asyncio.create_task(run_http_server("127.0.0.1", port, client))
+    await asyncio.sleep(0.15)
+    def _req(url: str, method: str = "GET", data: bytes | None = None) -> dict:
+        r = urllib.request.Request(url, data=data, method=method)
+        with urllib.request.urlopen(r, timeout=2.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        health = await asyncio.to_thread(_req, f"http://127.0.0.1:{port}/health")
+        assert health["ptt_supported"] is True
+
+        start_res = await asyncio.to_thread(_req, f"http://127.0.0.1:{port}/ptt/start", "POST", b"{}")
+        assert start_res["ok"] is True
+        await asyncio.sleep(0.05)
+        assert client._recording.is_set()
+
+        stop_res = await asyncio.to_thread(_req, f"http://127.0.0.1:{port}/ptt/stop", "POST", b"{}")
+        assert stop_res["ok"] is True
+        await asyncio.sleep(0.05)
+        assert not client._recording.is_set()
+    finally:
+        client._shutdown.set()
+        await asyncio.wait_for(task, timeout=3.0)

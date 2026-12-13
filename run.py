@@ -57,28 +57,91 @@ async def run_cli_input_loop(client: QuinceClient) -> None:
 
 
 async def run_http_server(host: str, port: int, client: QuinceClient) -> None:
-    """Lightweight HTTP status server for api.quince.jam (127.0.0.5:10000)."""
+    """Lightweight HTTP status & local PTT control server for api.quince.jam (127.0.0.5:10000)."""
     async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            line = await reader.readline()
+            raw_req_line = await reader.readline()
+            req_line = raw_req_line.decode("ascii", errors="ignore").strip()
+            parts = req_line.split()
+            method = parts[0].upper() if len(parts) >= 1 else "GET"
+            path = (parts[1].split("?", 1)[0] if len(parts) >= 2 else "/").rstrip("/") or "/"
+
+            content_length = 0
             while True:
                 h = await reader.readline()
                 if not h or h in (b"\r\n", b"\n"):
                     break
+                hs = h.decode("ascii", errors="ignore")
+                if hs.lower().startswith("content-length:"):
+                    try:
+                        content_length = max(0, int(hs.split(":", 1)[1].strip()))
+                    except ValueError:
+                        content_length = 0
+            if content_length > 0:
+                await reader.readexactly(min(content_length, 8192))
+
+            status_line = b"HTTP/1.1 200 OK"
             is_conn = getattr(getattr(client, "connection", None), "is_connected", False)
-            data = {
-                "status": "healthy",
-                "service": "quince",
-                "name": "Quince Voice Assistant Server",
-                "host": host,
-                "port": port,
-                "basket_connected": is_conn,
-            }
-            body = json.dumps(data).encode("utf-8")
+
+            if method == "OPTIONS":
+                body = b""
+                status_line = b"HTTP/1.1 204 No Content"
+            elif path in ("/", "/health", "/status"):
+                data = {
+                    "status": "healthy",
+                    "service": "quince",
+                    "name": "Quince Voice Assistant Server",
+                    "host": host,
+                    "port": port,
+                    "basket_connected": is_conn,
+                    "ptt_supported": True,
+                    "recording": client._recording.is_set(),
+                    "pipeline_busy": client._pipeline_busy.is_set(),
+                    "playback_active": client._playback_active.is_set(),
+                }
+                body = json.dumps(data).encode("utf-8")
+            elif method == "POST" and path == "/ptt/start":
+                if not is_conn:
+                    status_line = b"HTTP/1.1 503 Service Unavailable"
+                    body = json.dumps({"ok": False, "error": "basket_disconnected"}).encode("utf-8")
+                else:
+                    client._schedule(client._interrupt_and_start_recording())
+                    body = json.dumps({"ok": True, "action": "start", "recording": True}).encode("utf-8")
+            elif method == "POST" and path == "/ptt/stop":
+                client._schedule(client._stop_recording())
+                body = json.dumps({"ok": True, "action": "stop", "recording": False}).encode("utf-8")
+            elif method == "POST" and path == "/ptt/toggle":
+                if client._recording.is_set():
+                    client._schedule(client._stop_recording())
+                    body = json.dumps({"ok": True, "action": "stop", "recording": False}).encode("utf-8")
+                elif not is_conn:
+                    status_line = b"HTTP/1.1 503 Service Unavailable"
+                    body = json.dumps({"ok": False, "error": "basket_disconnected"}).encode("utf-8")
+                else:
+                    client._schedule(client._interrupt_and_start_recording())
+                    body = json.dumps({"ok": True, "action": "start", "recording": True}).encode("utf-8")
+            elif method == "POST" and path == "/ptt/cancel":
+                async def _do_cancel() -> None:
+                    from src.transport.protocol import build_cancel_message
+                    client._playback_interrupted.set()
+                    client.player.interrupt()
+                    try:
+                        await client.connection.send(json.dumps(build_cancel_message()))
+                    except Exception:
+                        pass
+                    client._on_turn_finished()
+                client._schedule(_do_cancel())
+                body = json.dumps({"ok": True, "action": "cancel"}).encode("utf-8")
+            else:
+                status_line = b"HTTP/1.1 404 Not Found"
+                body = json.dumps({"ok": False, "error": "not_found", "path": path}).encode("utf-8")
+
             resp = (
-                b"HTTP/1.1 200 OK\r\n"
-                b"Content-Type: application/json\r\n"
+                status_line
+                + b"\r\nContent-Type: application/json\r\n"
                 b"Access-Control-Allow-Origin: *\r\n"
+                b"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                b"Access-Control-Allow-Headers: Content-Type\r\n"
                 b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
                 b"Connection: close\r\n\r\n" + body
             )
